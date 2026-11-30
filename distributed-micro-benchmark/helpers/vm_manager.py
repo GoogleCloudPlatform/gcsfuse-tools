@@ -91,6 +91,8 @@ def run_worker_script(vm_name, zone, project, script_path, benchmark_id, artifac
                 )
             except Exception as e:
                 print(f"Failed to upload script to {vm_name}: {e}")
+                if getattr(e, 'stderr', None):
+                    print(e.stderr.strip())
                 raise
     
     script_filename = os.path.basename(script_path)
@@ -106,8 +108,10 @@ def run_worker_script(vm_name, zone, project, script_path, benchmark_id, artifac
     # after the last session ends, which kills any in-flight snap `gcloud` call
     # (snap places each invocation in a scope under the user manager) and fails
     # the worker with exit code 143. Idempotent; no-op if already enabled.
+    # Best effort: on OS Login VMs systemd-logind can't look up the user, so
+    # enable-linger fails there and must not block the launch.
     exec_command = (
-        f'sudo loginctl enable-linger $(id -un) && '
+        f'sudo loginctl enable-linger "$(id -un)"; '
         f'sudo systemd-run '
         f'--uid=$(id -u) '
         f'--gid=$(id -g) '
@@ -131,6 +135,8 @@ def run_worker_script(vm_name, zone, project, script_path, benchmark_id, artifac
         )
     except Exception as e:
         print(f"Failed to execute script on {vm_name}: {e}")
+        if getattr(e, 'stderr', None):
+            print(e.stderr.strip())
         raise
 
 

@@ -93,6 +93,7 @@ You can edit these files or change `READ_FIO_JOB_FILE` and `WRITE_FIO_JOB_FILE` 
 
 - `PROJECT`: Your Google Cloud project ID.
 - `INSTANCE_GROUP_NAME`: The name of the Managed Instance Group or the name of a **single GCE VM** to use as the worker. The orchestrator automatically detects whether this is a MIG or a single VM and routes workloads accordingly.
+  Worker VMs need write access to Cloud Storage, so create them (or their instance template) with `--scopes=cloud-platform`. The default scopes only allow reading from Cloud Storage, so workers can't upload results or run write tests.
 - `REGIONAL_TEST_DATA_BUCKET`: A pre-existing bucket used for reading/writing test data.
 - `ARTIFACTS_BUCKET`: A bucket used to store scripts and intermediate benchmark logs.
 - `ZONE`: The Google Cloud zone where the instance group or VM is located.
