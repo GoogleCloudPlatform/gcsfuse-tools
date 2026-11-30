@@ -106,8 +106,10 @@ def run_worker_script(vm_name, zone, project, script_path, benchmark_id, artifac
     # after the last session ends, which kills any in-flight snap `gcloud` call
     # (snap places each invocation in a scope under the user manager) and fails
     # the worker with exit code 143. Idempotent; no-op if already enabled.
+    # Best effort: on OS Login VMs systemd-logind can't look up the user, so
+    # enable-linger fails there and must not block the launch.
     exec_command = (
-        f'sudo loginctl enable-linger $(id -un) && '
+        f'sudo loginctl enable-linger $(id -un); '
         f'sudo systemd-run '
         f'--uid=$(id -u) '
         f'--gid=$(id -g) '
