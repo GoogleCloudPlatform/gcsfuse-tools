@@ -144,6 +144,18 @@ class TestCleanerConfig(unittest.TestCase):
         self.assertEqual(config.concurrency, 8)
         self.assertEqual(config.batch_size, 20)
 
+    def test_from_request_json_string_booleans(self):
+        config = CleanerConfig.from_request(
+            request_data={
+                "dry_run": "false",
+                "apply_olm_fallback": "false",
+                "enable_bq_logging": "false",
+            }
+        )
+        self.assertFalse(config.dry_run)
+        self.assertFalse(config.apply_olm_fallback)
+        self.assertFalse(config.enable_bq_logging)
+
     def test_from_query_args(self):
         args = {
             "project": "proj-single",
@@ -512,6 +524,16 @@ class TestServiceLayer(unittest.TestCase):
     def test_process_request_validation_error(self):
         res, code = process_request(request_data={"age_days": -5})
         self.assertEqual(code, 400)
+        self.assertEqual(res["status"], "error")
+
+    def test_process_request_list_buckets_error_returns_502(self):
+        mock_gcs_client = MagicMock(spec=GCSClient)
+        mock_gcs_client.list_buckets.side_effect = RuntimeError("403 Permission denied")
+        res, code = process_request(
+            request_data={"projects": ["test-proj"], "enable_bq_logging": False},
+            gcs_client=mock_gcs_client,
+        )
+        self.assertEqual(code, 502)
         self.assertEqual(res["status"], "error")
 
     def test_healthz_endpoint(self):

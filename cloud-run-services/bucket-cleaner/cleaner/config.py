@@ -25,6 +25,13 @@ def _parse_age_days(val: Any) -> Union[int, float]:
     return int(f) if f.is_integer() else f
 
 
+def _parse_bool(val: Any) -> bool:
+    """Parse booleans consistently from bools or string values ('true'/'false')."""
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() in ("true", "1", "yes")
+
+
 @dataclass(frozen=True)
 class CleanerConfig:
     """Immutable runtime configuration parameters for Bucket Cleaner."""
@@ -214,11 +221,7 @@ class CleanerConfig:
                     pass
 
             if "dry_run" in request_data:
-                d_val = request_data["dry_run"]
-                if isinstance(d_val, bool):
-                    data["dry_run"] = d_val
-                else:
-                    data["dry_run"] = str(d_val).strip().lower() in ("true", "1", "yes")
+                data["dry_run"] = _parse_bool(request_data["dry_run"])
 
             if "concurrency" in request_data:
                 data["concurrency"] = int(request_data["concurrency"])
@@ -227,7 +230,7 @@ class CleanerConfig:
                 data["batch_size"] = int(request_data["batch_size"])
 
             if "apply_olm_fallback" in request_data:
-                data["apply_olm_fallback"] = bool(request_data["apply_olm_fallback"])
+                data["apply_olm_fallback"] = _parse_bool(request_data["apply_olm_fallback"])
 
             if "bucket_delete_timeout" in request_data:
                 try:
@@ -255,7 +258,7 @@ class CleanerConfig:
             if "bq_table" in request_data:
                 data["bq_table"] = str(request_data["bq_table"])
             if "enable_bq_logging" in request_data:
-                data["enable_bq_logging"] = bool(request_data["enable_bq_logging"])
+                data["enable_bq_logging"] = _parse_bool(request_data["enable_bq_logging"])
 
         # Construct and validate
         config = cls(**data)

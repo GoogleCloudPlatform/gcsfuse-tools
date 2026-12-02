@@ -156,12 +156,14 @@ class BucketProcessor:
 
         overall_summary["elapsed_seconds"] = round(time.monotonic() - sweep_start, 2)
 
+        project_error_count = sum(1 for p in project_results.values() if p.get("error"))
         status = "success"
-        if overall_summary["failed_count"] > 0:
+        if overall_summary["failed_count"] > 0 or project_error_count > 0:
             has_progress = (
                 overall_summary["deleted_count"] > 0
                 or overall_summary["olm_count"] > 0
                 or overall_summary["rcu_disabling_count"] > 0
+                or (project_error_count > 0 and project_error_count < len(project_results))
             )
             status = "partial_success" if has_progress else "error"
 
@@ -373,6 +375,7 @@ class BucketProcessor:
             effective_timeout = min(float(self.config.bucket_delete_timeout), remaining_budget)
             bucket_deadline = now_mono + effective_timeout
 
+            delete_future = None
             try:
                 delete_future = deleter_executor.submit(
                     self.client.delete_bucket, bucket, force=True, deadline=bucket_deadline
@@ -383,6 +386,8 @@ class BucketProcessor:
                 logger.info("Deferring gs://%s until Rapid Cache detaches: %s", b_name, rcu_err)
                 return "rcu_disabling", b_name, str(rcu_err)
             except Exception as del_err:
+                if delete_future is not None:
+                    delete_future.cancel()
                 if isinstance(del_err, TimeoutError) or type(del_err).__name__ == "TimeoutError":
                     if sweep_deadline is not None and time.monotonic() >= sweep_deadline:
                         logger.info("Sweep time budget reached during gs://%s; deferring to next run.", b_name)

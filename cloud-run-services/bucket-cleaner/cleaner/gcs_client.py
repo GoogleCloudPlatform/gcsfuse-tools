@@ -15,6 +15,7 @@
 """Google Cloud Storage API client wrapper supporting multi-project operations."""
 
 import logging
+import threading
 import time
 from typing import Any, Dict, List, Optional, Union
 from urllib.parse import quote
@@ -24,9 +25,15 @@ try:
 except ImportError:
     storage = None
 
+try:
+    from requests.adapters import HTTPAdapter
+except ImportError:
+    HTTPAdapter = None
+
 logger = logging.getLogger(__name__)
 
 _OBJECT_DELETE_BATCH_SIZE = 100
+_HTTP_POOL_SIZE = 64
 
 
 class RapidCacheAttachedError(Exception):
@@ -78,17 +85,26 @@ class GCSClient:
             lambda project_id: storage.Client(project=project_id) if storage else None
         )
         self._clients: Dict[str, Any] = {}
+        self._clients_lock = threading.Lock()
 
     def get_client(self, project_id: str) -> Any:
-        if project_id not in self._clients:
-            if self._client_factory:
-                self._clients[project_id] = self._client_factory(project_id)
-            if not self._clients.get(project_id):
-                raise RuntimeError(
-                    f"Google Cloud Storage client could not be initialized for project '{project_id}'. "
-                    "Ensure 'google-cloud-storage' is installed and GCP credentials are configured."
-                )
-        return self._clients[project_id]
+        with self._clients_lock:
+            if project_id not in self._clients:
+                if self._client_factory:
+                    client = self._client_factory(project_id)
+                    # Size urllib3 connection pool above max concurrency to avoid pool churn.
+                    http_session = getattr(client, "_http", None)
+                    if HTTPAdapter is not None and http_session is not None and hasattr(http_session, "mount"):
+                        adapter = HTTPAdapter(pool_connections=_HTTP_POOL_SIZE, pool_maxsize=_HTTP_POOL_SIZE)
+                        http_session.mount("https://", adapter)
+                        http_session.mount("http://", adapter)
+                    self._clients[project_id] = client
+                if not self._clients.get(project_id):
+                    raise RuntimeError(
+                        f"Google Cloud Storage client could not be initialized for project '{project_id}'. "
+                        "Ensure 'google-cloud-storage' is installed and GCP credentials are configured."
+                    )
+            return self._clients[project_id]
 
     def _resolve_bucket_client(self, bucket: Any) -> Optional[Any]:
         """Return the storage.Client associated with a Bucket object."""
