@@ -15,8 +15,10 @@
 """100% Offline Mock Unit Tests for Bucket Cleaner."""
 
 import datetime
+import itertools
 import os
 import sys
+import time
 import types
 import unittest
 from unittest.mock import ANY, MagicMock, patch
@@ -103,7 +105,12 @@ if _PACKAGE_ROOT not in sys.path:
     sys.path.insert(0, _PACKAGE_ROOT)
 
 from cleaner.config import CleanerConfig
-from cleaner.gcs_client import GCSClient, RapidCacheAttachedError
+from cleaner.gcs_client import (
+    BucketDeleteDeferredError,
+    EmptyingTimeoutError,
+    GCSClient,
+    RapidCacheAttachedError,
+)
 from cleaner.bucket_processor import BucketProcessor
 from cleaner.service import process_request
 import main
@@ -168,12 +175,11 @@ class TestCleanerConfig(unittest.TestCase):
         self.assertTrue(config.dry_run)
 
     def test_age_hours_sub_day_resolution(self):
-        # 12 hours should resolve to 0.5 days without integer truncation
-        config1 = CleanerConfig.from_request(request_data={"age_hours": 12})
-        self.assertEqual(config1.age_days, 0.5)
-        self.assertEqual(config1.age_hours, 12)
+        # Sub-day ages are rejected so running e2e jobs never lose their buckets.
+        with self.assertRaises(ValueError):
+            CleanerConfig.from_request(request_data={"age_hours": 12})
 
-        # 36 hours should resolve to 1.5 days
+        # 36 hours should resolve to 1.5 days without integer truncation
         config2 = CleanerConfig.from_request(query_args={"age_hours": "36"})
         self.assertEqual(config2.age_days, 1.5)
         self.assertEqual(config2.age_hours, 36)
@@ -199,6 +205,14 @@ class TestCleanerConfig(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             CleanerConfig(max_runtime_seconds=0).validate()
+
+        with self.assertRaises(ValueError):
+            CleanerConfig(bucket_delete_interval_seconds=-1).validate()
+
+    def test_bucket_delete_interval_resolution(self):
+        self.assertEqual(CleanerConfig().bucket_delete_interval_seconds, 2.0)
+        config = CleanerConfig.from_request(request_data={"bucket_delete_interval_seconds": "0.5"})
+        self.assertEqual(config.bucket_delete_interval_seconds, 0.5)
 
 
 class TestBucketProcessor(unittest.TestCase):
@@ -401,7 +415,8 @@ class TestBucketProcessor(unittest.TestCase):
         processor = BucketProcessor(config=config, gcs_client=mock_gcs_client)
 
         # Simulate clock jumping past the sweep deadline immediately before processing buckets.
-        with patch("cleaner.bucket_processor.time.monotonic", side_effect=[100.0, 100.0, 200.0, 200.0, 200.0]):
+        clock = itertools.chain([100.0, 100.0], itertools.repeat(200.0))
+        with patch("cleaner.bucket_processor.time.monotonic", side_effect=lambda: next(clock)):
             result = processor.process_all_projects()
 
         self.assertEqual(result["status"], "success")
@@ -410,14 +425,102 @@ class TestBucketProcessor(unittest.TestCase):
         self.assertEqual(result["summary"]["deleted_count"], 0)
         mock_gcs_client.delete_bucket.assert_not_called()
 
+    def test_deferred_bucket_is_not_failed_or_olm(self):
+        mock_gcs_client = MagicMock(spec=GCSClient)
+        b1 = self._create_mock_bucket("gcsfuse-e2e-ratelimited", self.old_time)
+        mock_gcs_client.list_buckets.return_value = [b1]
+        mock_gcs_client.delete_bucket.side_effect = BucketDeleteDeferredError("rate limit")
+
+        config = CleanerConfig(projects=["test-proj"], age_days=3, dry_run=False, enable_bq_logging=False)
+        result = BucketProcessor(config=config, gcs_client=mock_gcs_client).process_all_projects()
+
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["summary"]["deferred_count"], 1)
+        self.assertFalse(result["summary"]["time_budget_reached"])
+        self.assertEqual(result["summary"]["olm_count"], 0)
+        self.assertEqual(result["summary"]["failed_count"], 0)
+        mock_gcs_client.apply_lifecycle_rule.assert_not_called()
+
+    def test_emptying_timeout_applies_olm(self):
+        mock_gcs_client = MagicMock(spec=GCSClient)
+        b1 = self._create_mock_bucket("gcsfuse-e2e-huge", self.old_time)
+        mock_gcs_client.list_buckets.return_value = [b1]
+        mock_gcs_client.delete_bucket.side_effect = EmptyingTimeoutError("objects remain")
+
+        config = CleanerConfig(projects=["test-proj"], age_days=3, dry_run=False, enable_bq_logging=False)
+        result = BucketProcessor(config=config, gcs_client=mock_gcs_client).process_all_projects()
+
+        self.assertEqual(result["summary"]["olm_count"], 1)
+        mock_gcs_client.apply_lifecycle_rule.assert_called_once_with(b1, age_days=1)
+
+    def test_olm_patch_404_counts_as_deleted(self):
+        mock_gcs_client = MagicMock(spec=GCSClient)
+        b1 = self._create_mock_bucket("gcsfuse-e2e-gone", self.old_time)
+        mock_gcs_client.list_buckets.return_value = [b1]
+        mock_gcs_client.delete_bucket.side_effect = RuntimeError("409 not empty")
+        not_found = RuntimeError("404 Not Found")
+        not_found.code = 404
+        mock_gcs_client.apply_lifecycle_rule.side_effect = not_found
+
+        config = CleanerConfig(projects=["test-proj"], age_days=3, dry_run=False, enable_bq_logging=False)
+        result = BucketProcessor(config=config, gcs_client=mock_gcs_client).process_all_projects()
+
+        self.assertEqual(result["summary"]["deleted_count"], 1)
+        self.assertEqual(result["summary"]["failed_count"], 0)
+
+    def test_olm_skipped_when_sweep_budget_nearly_used(self):
+        mock_gcs_client = MagicMock(spec=GCSClient)
+        b1 = self._create_mock_bucket("gcsfuse-e2e-late", self.old_time)
+        mock_gcs_client.list_buckets.return_value = [b1]
+        mock_gcs_client.delete_bucket.side_effect = EmptyingTimeoutError("objects remain")
+
+        config = CleanerConfig(
+            projects=["test-proj"], age_days=3, max_runtime_seconds=20, dry_run=False, enable_bq_logging=False
+        )
+        result = BucketProcessor(config=config, gcs_client=mock_gcs_client).process_all_projects()
+
+        self.assertEqual(result["summary"]["olm_count"], 0)
+        self.assertEqual(result["summary"]["deferred_count"], 1)
+        self.assertTrue(result["summary"]["time_budget_reached"])
+        mock_gcs_client.apply_lifecycle_rule.assert_not_called()
+
+    def test_hung_delete_call_is_deferred_without_olm(self):
+        mock_gcs_client = MagicMock(spec=GCSClient)
+        b1 = self._create_mock_bucket("gcsfuse-e2e-hung", self.old_time)
+        mock_gcs_client.list_buckets.return_value = [b1]
+        mock_gcs_client.delete_bucket.side_effect = lambda *args, **kwargs: time.sleep(2)
+
+        config = CleanerConfig(
+            projects=["test-proj"], age_days=3, bucket_delete_timeout=1, dry_run=False, enable_bq_logging=False
+        )
+        with patch("cleaner.bucket_processor._HARD_TIMEOUT_GRACE_SECONDS", 0.1):
+            result = BucketProcessor(config=config, gcs_client=mock_gcs_client).process_all_projects()
+
+        self.assertEqual(result["summary"]["deferred_count"], 1)
+        self.assertEqual(result["summary"]["olm_count"], 0)
+        mock_gcs_client.apply_lifecycle_rule.assert_not_called()
+
+
+def _api_error(code: int, msg: str) -> Exception:
+    err = RuntimeError(msg)
+    err.code = code
+    return err
+
+
+def _mock_bucket(name: str, storage_client: MagicMock, hns: bool) -> MagicMock:
+    bucket = MagicMock()
+    bucket.name = name
+    bucket.client = storage_client
+    bucket.hierarchical_namespace_enabled = hns
+    bucket._properties = {"hierarchicalNamespace": {"enabled": True}} if hns else {}
+    return bucket
+
 
 class TestGCSClientAllBucketTypes(unittest.TestCase):
     """Unit tests for GCSClient object emptying, managed/HNS folders, and RCU cache disable."""
 
     def _make_api_error(self, code: int, msg: str) -> Exception:
-        err = RuntimeError(msg)
-        err.code = code
-        return err
+        return _api_error(code, msg)
 
     def test_empties_more_than_256_objects_then_deletes_bucket(self):
         storage_client = MagicMock()
@@ -425,18 +528,31 @@ class TestGCSClientAllBucketTypes(unittest.TestCase):
         blobs = [MagicMock() for _ in range(305)]
         storage_client.list_blobs.return_value = iter(blobs)
 
-        bucket = MagicMock()
-        bucket.name = "gcsfuse-e2e-large-flat-1"
-        bucket.client = storage_client
-        bucket.hierarchical_namespace_enabled = False
-        bucket._properties = {}
+        bucket = _mock_bucket("gcsfuse-e2e-large-flat-1", storage_client, hns=False)
 
-        gcs = GCSClient()
+        gcs = GCSClient(bucket_delete_interval_seconds=0)
         gcs.delete_bucket(bucket, force=True)
 
         self.assertEqual(storage_client.batch.call_count, 4)  # 100 + 100 + 100 + 5
         self.assertEqual(sum(b.delete.call_count for b in blobs), 305)
-        bucket.delete.assert_called_once_with(force=False)
+        self.assertTrue(storage_client.list_blobs.call_args.kwargs["versions"])
+        bucket.delete.assert_called_once_with(force=False, timeout=ANY, retry=None)
+
+    def test_batch_error_falls_back_to_per_object_delete(self):
+        storage_client = MagicMock()
+        storage_client._connection.api_request.return_value = {}
+        storage_client.batch.side_effect = _api_error(503, "503 backend error")
+        blobs = [MagicMock() for _ in range(3)]
+        storage_client.list_blobs.return_value = iter(blobs)
+
+        bucket = _mock_bucket("gcsfuse-e2e-batch-flat-1", storage_client, hns=False)
+
+        GCSClient(bucket_delete_interval_seconds=0).delete_bucket(bucket, force=True)
+
+        for blob in blobs:
+            blob.delete.assert_called_once()
+            self.assertIn("timeout", blob.delete.call_args.kwargs)
+        bucket.delete.assert_called_once_with(force=False, timeout=ANY, retry=None)
 
     def test_deletes_managed_folders_and_hns_folders_deepest_first(self):
         storage_client = MagicMock()
@@ -444,7 +560,7 @@ class TestGCSClientAllBucketTypes(unittest.TestCase):
 
         calls = []
 
-        def fake_api_request(method, path, query_params=None):
+        def fake_api_request(method, path, query_params=None, **_kwargs):
             calls.append((method, path, query_params))
             if method == "GET" and path.endswith("/managedFolders"):
                 return {"items": [{"name": "a/"}, {"name": "a/b/"}]}
@@ -454,13 +570,9 @@ class TestGCSClientAllBucketTypes(unittest.TestCase):
 
         storage_client._connection.api_request.side_effect = fake_api_request
 
-        bucket = MagicMock()
-        bucket.name = "gcsfuse-e2e-mf-hns-1"
-        bucket.client = storage_client
-        bucket.hierarchical_namespace_enabled = True
-        bucket._properties = {"hierarchicalNamespace": {"enabled": True}}
+        bucket = _mock_bucket("gcsfuse-e2e-mf-hns-1", storage_client, hns=True)
 
-        gcs = GCSClient()
+        gcs = GCSClient(bucket_delete_interval_seconds=0)
         gcs.delete_bucket(bucket, force=True)
 
         delete_paths = [p for m, p, _ in calls if m == "DELETE"]
@@ -473,14 +585,168 @@ class TestGCSClientAllBucketTypes(unittest.TestCase):
                 "/b/gcsfuse-e2e-mf-hns-1/folders/dir1%2F",
             ],
         )
-        bucket.delete.assert_called_once_with(force=False)
+        bucket.delete.assert_called_once_with(force=False, timeout=ANY, retry=None)
+
+    def test_large_hns_tree_uses_recursive_delete_then_deletes_bucket(self):
+        storage_client = MagicMock()
+        storage_client.list_blobs.return_value = iter([])
+        folders = [{"name": "top/"}] + [{"name": f"top/c{i}/"} for i in range(60)]
+        polls = iter([{"items": [{"name": "top/"}]}, {}])
+        calls = []
+
+        def fake_api_request(method, path, query_params=None, **_kwargs):
+            calls.append((method, path))
+            if method == "GET" and path.endswith("/folders"):
+                if (query_params or {}).get("pageSize") == 1:
+                    return next(polls)
+                return {"items": folders}
+            return {}
+
+        storage_client._connection.api_request.side_effect = fake_api_request
+        bucket = _mock_bucket("gcsfuse-e2e-big-hns-1", storage_client, hns=True)
+
+        with patch("cleaner.gcs_client._RECURSIVE_POLL_SECONDS", 0.01):
+            GCSClient(bucket_delete_interval_seconds=0).delete_bucket(bucket, force=True)
+
+        recursive = [p for m, p in calls if m == "POST" and p.endswith("/deleteRecursive")]
+        self.assertEqual(recursive, ["/b/gcsfuse-e2e-big-hns-1/folders/top%2F/deleteRecursive"])
+        self.assertFalse([p for m, p in calls if m == "DELETE" and "/folders/" in p])
+        self.assertEqual(storage_client.list_blobs.call_args.kwargs["delimiter"], "/")
+        bucket.delete.assert_called_once_with(force=False, timeout=ANY, retry=None)
+
+    def test_recursive_delete_still_running_at_deadline_is_deferred(self):
+        storage_client = MagicMock()
+        storage_client.list_blobs.return_value = iter([])
+        folders = [{"name": "root/"}] + [{"name": f"root/d{i}/"} for i in range(60)]
+
+        def fake_api_request(method, path, query_params=None, **_kwargs):
+            if method == "GET" and path.endswith("/folders"):
+                return {"items": folders[:1]} if (query_params or {}).get("pageSize") == 1 else {"items": folders}
+            return {}
+
+        storage_client._connection.api_request.side_effect = fake_api_request
+        bucket = _mock_bucket("gcsfuse-e2e-slow-hns-1", storage_client, hns=True)
+
+        with patch("cleaner.gcs_client._RECURSIVE_POLL_SECONDS", 5.0):
+            with self.assertRaises(BucketDeleteDeferredError):
+                GCSClient(bucket_delete_interval_seconds=0).delete_bucket(
+                    bucket, force=True, deadline=time.monotonic() + 2.0
+                )
+        bucket.delete.assert_not_called()
+
+    def test_many_top_level_folders_are_deleted_in_parallel_without_recursive(self):
+        storage_client = MagicMock()
+        storage_client.list_blobs.return_value = iter([])
+        folders = [{"name": f"Test{i}/"} for i in range(60)]
+        calls = []
+
+        def fake_api_request(method, path, query_params=None, **_kwargs):
+            calls.append((method, path))
+            if method == "GET" and path.endswith("/folders"):
+                return {"items": folders}
+            return {}
+
+        storage_client._connection.api_request.side_effect = fake_api_request
+        bucket = _mock_bucket("gcsfuse-e2e-flat-tree-hns-1", storage_client, hns=True)
+
+        gcs = GCSClient(bucket_delete_interval_seconds=0)
+        gcs.delete_bucket(bucket, force=True)
+
+        self.assertEqual(len([p for m, p in calls if m == "DELETE" and "/folders/" in p]), 60)
+        self.assertFalse([p for m, p in calls if p.endswith("/deleteRecursive")])
+        self.assertEqual(gcs.stats_snapshot()["folders_deleted"], 60)
+        bucket.delete.assert_called_once_with(force=False, timeout=ANY, retry=None)
+
+    def test_rapid_cache_check_failure_does_not_block_delete(self):
+        storage_client = MagicMock()
+        storage_client.list_blobs.return_value = iter([])
+
+        def fake_api_request(method, path, query_params=None, **_kwargs):
+            if path.endswith("/rapidCaches"):
+                raise _api_error(403, "403 missing storage.rapidCaches.list")
+            return {}
+
+        storage_client._connection.api_request.side_effect = fake_api_request
+        bucket = _mock_bucket("gcsfuse-e2e-hns-403-1", storage_client, hns=True)
+
+        GCSClient(bucket_delete_interval_seconds=0).delete_bucket(bucket, force=True)
+        bucket.delete.assert_called_once()
+
+    def test_rcu_detected_from_delete_error_when_hns_flag_missing(self):
+        storage_client = MagicMock()
+        storage_client.list_blobs.return_value = iter([])
+
+        def fake_api_request(method, path, query_params=None, **_kwargs):
+            if method == "GET" and path.endswith("/rapidCaches"):
+                return {"items": [{"rapidCacheId": "us-east7-c", "state": "running"}]}
+            return {}
+
+        storage_client._connection.api_request.side_effect = fake_api_request
+        bucket = _mock_bucket("gcsfuse-e2e-rcu-noflag-1", storage_client, hns=False)
+        bucket.delete.side_effect = _api_error(412, "The bucket you tried to delete has Rapid Cache Ultra.")
+
+        with self.assertRaises(RapidCacheAttachedError):
+            GCSClient(bucket_delete_interval_seconds=0).delete_bucket(bucket, force=True)
+
+    def test_running_operation_on_bucket_delete_is_deferred(self):
+        storage_client = MagicMock()
+        storage_client.list_blobs.return_value = iter([])
+        storage_client._connection.api_request.return_value = {}
+        bucket = _mock_bucket("gcsfuse-e2e-lro-1", storage_client, hns=False)
+        bucket.delete.side_effect = _api_error(
+            400, "The bucket you tried to delete contains uncompleted long-running operations."
+        )
+
+        with self.assertRaises(BucketDeleteDeferredError):
+            GCSClient(bucket_delete_interval_seconds=0).delete_bucket(
+                bucket, force=True, deadline=time.monotonic() + 1.0
+            )
+
+    def test_flat_bucket_folders_api_409_means_no_folders(self):
+        storage_client = MagicMock()
+        storage_client._connection.api_request.side_effect = _api_error(409, "409 not an HNS bucket")
+        names = GCSClient()._list_resource_names(storage_client, "/b/flat/folders", deadline=None)
+        self.assertIsNone(names)
+
+    def test_bucket_delete_retries_throttling_then_succeeds(self):
+        storage_client = MagicMock()
+        storage_client.project = "test-proj"
+        bucket = _mock_bucket("gcsfuse-e2e-429-1", storage_client, hns=False)
+        bucket.delete.side_effect = [_api_error(429, "429 rateLimitExceeded"), None]
+
+        gcs = GCSClient(bucket_delete_interval_seconds=0)
+        gcs._delete_empty_bucket(bucket, storage_client, deadline=None)
+
+        self.assertEqual(bucket.delete.call_count, 2)
+        self.assertEqual(gcs.stats_snapshot()["bucket_delete_throttled"], 1)
+
+    def test_bucket_delete_rate_limit_defers_when_no_slot_before_deadline(self):
+        storage_client = MagicMock()
+        storage_client.project = "test-proj"
+        first = _mock_bucket("gcsfuse-e2e-slot-1", storage_client, hns=False)
+        second = _mock_bucket("gcsfuse-e2e-slot-2", storage_client, hns=False)
+
+        gcs = GCSClient(bucket_delete_interval_seconds=100)
+        gcs._delete_empty_bucket(first, storage_client, deadline=None)
+        with self.assertRaises(BucketDeleteDeferredError):
+            gcs._delete_empty_bucket(second, storage_client, deadline=time.monotonic() + 1.0)
+        second.delete.assert_not_called()
+
+    def test_api_request_retries_transient_errors(self):
+        storage_client = MagicMock()
+        storage_client._connection.api_request.side_effect = [_api_error(503, "503"), {"items": []}]
+        gcs = GCSClient()
+        with patch("cleaner.gcs_client.time.sleep"):
+            resp = gcs._api_request(storage_client, "GET", "/b/x/folders")
+        self.assertEqual(resp, {"items": []})
+        self.assertEqual(gcs.stats_snapshot()["api_retries"], 1)
 
     def test_rcu_bucket_triggers_async_disable_and_skips_if_already_disabled(self):
         storage_client = MagicMock()
         storage_client.list_blobs.return_value = iter([])
         disable_calls = []
 
-        def fake_api_request(method, path, query_params=None):
+        def fake_api_request(method, path, query_params=None, **_kwargs):
             if method == "GET" and path.endswith("/rapidCaches"):
                 return {
                     "items": [
@@ -495,18 +761,16 @@ class TestGCSClientAllBucketTypes(unittest.TestCase):
 
         storage_client._connection.api_request.side_effect = fake_api_request
 
-        bucket = MagicMock()
-        bucket.name = "gcsfuse-e2e-ops-rcu-1"
-        bucket.client = storage_client
-        bucket.hierarchical_namespace_enabled = True
-        bucket._properties = {"hierarchicalNamespace": {"enabled": True}}
-        bucket.delete.side_effect = self._make_api_error(409, "409 BUCKET_HAS_RAPID_CACHE")
+        bucket = _mock_bucket("gcsfuse-e2e-ops-rcu-1", storage_client, hns=True)
 
-        gcs = GCSClient()
+        gcs = GCSClient(bucket_delete_interval_seconds=0)
         with self.assertRaises(RapidCacheAttachedError):
             gcs.delete_bucket(bucket, force=True)
 
         self.assertEqual(disable_calls, ["/b/gcsfuse-e2e-ops-rcu-1/rapidCaches/us-east7-c/disable"])
+        # The cache is checked first, so no emptying or rate-limited delete call is wasted.
+        storage_client.list_blobs.assert_not_called()
+        bucket.delete.assert_not_called()
 
     def test_apply_lifecycle_rule_is_idempotent(self):
         bucket = MagicMock()
@@ -535,6 +799,33 @@ class TestServiceLayer(unittest.TestCase):
         )
         self.assertEqual(code, 502)
         self.assertEqual(res["status"], "error")
+
+    def test_process_request_status_codes(self):
+        old = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=5)
+        ok_bucket, bad_bucket = MagicMock(), MagicMock()
+        ok_bucket.name, bad_bucket.name = "gcsfuse-e2e-ok", "gcsfuse-e2e-bad"
+        ok_bucket.time_created = bad_bucket.time_created = old
+        ok_bucket.labels = bad_bucket.labels = {}
+
+        mock_gcs_client = MagicMock(spec=GCSClient)
+        mock_gcs_client.list_buckets.return_value = [ok_bucket, bad_bucket]
+        mock_gcs_client.delete_bucket.side_effect = lambda b, **_kw: (
+            (_ for _ in ()).throw(RuntimeError("403 denied")) if b is bad_bucket else None
+        )
+        request = {"projects": ["p"], "enable_bq_logging": False, "apply_olm_fallback": False}
+        res, code = process_request(request_data=request, gcs_client=mock_gcs_client)
+        self.assertEqual((res["status"], code), ("partial_success", 200))
+
+        mock_gcs_client.list_buckets.return_value = [bad_bucket]
+        res, code = process_request(request_data=request, gcs_client=mock_gcs_client)
+        self.assertEqual((res["status"], code), ("error", 502))
+
+    @patch("cleaner.bucket_processor.BucketProcessor._record_metrics_to_bigquery")
+    def test_dry_run_does_not_write_bigquery_metrics(self, mock_record_bq):
+        mock_gcs_client = MagicMock(spec=GCSClient)
+        mock_gcs_client.list_buckets.return_value = []
+        process_request(request_data={"projects": ["p"], "dry_run": True}, gcs_client=mock_gcs_client)
+        mock_record_bq.assert_not_called()
 
     def test_healthz_endpoint(self):
         client = main.app.test_client()

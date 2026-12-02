@@ -66,7 +66,7 @@ def process_request(
             "error": f"Internal configuration error: {exc}",
         }, 500
 
-    client = gcs_client or GCSClient()
+    client = gcs_client or GCSClient(bucket_delete_interval_seconds=config.bucket_delete_interval_seconds)
     processor = BucketProcessor(config=config, gcs_client=client)
 
     try:

@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 import os
 from typing import Any, Dict, List, Optional, Union
 
+MIN_AGE_DAYS = 1
+
 
 def _parse_age_days(val: Any) -> Union[int, float]:
     """Parse age in days, returning an int if whole or float for fractional days."""
@@ -44,8 +46,10 @@ class CleanerConfig:
     batch_size: int = 50
     apply_olm_fallback: bool = True
     bucket_delete_timeout: int = 120
-    # Leave ~100s headroom inside Cloud Scheduler's 1800s (30m) max HTTP attempt deadline.
+    # Budget + 45s hang grace stays under Cloud Scheduler's 1800s (30m) max HTTP attempt deadline.
     max_runtime_seconds: int = 1700
+    # GCS allows roughly one bucket create/delete per 2s per project.
+    bucket_delete_interval_seconds: float = 2.0
     max_delete: Optional[int] = None
     bq_project: str = "gcs-fuse-test-ml"
     bq_dataset: str = "bucket_cleaner_metrics"
@@ -116,6 +120,12 @@ class CleanerConfig:
             except ValueError:
                 pass
 
+        if "BUCKET_DELETE_INTERVAL_SECONDS" in os.environ:
+            try:
+                data["bucket_delete_interval_seconds"] = float(os.environ["BUCKET_DELETE_INTERVAL_SECONDS"])
+            except ValueError:
+                pass
+
         if "MAX_DELETE" in os.environ:
             try:
                 data["max_delete"] = int(os.environ["MAX_DELETE"])
@@ -172,6 +182,12 @@ class CleanerConfig:
             if "max_runtime_seconds" in query_args:
                 try:
                     data["max_runtime_seconds"] = int(query_args["max_runtime_seconds"])
+                except ValueError:
+                    pass
+
+            if "bucket_delete_interval_seconds" in query_args:
+                try:
+                    data["bucket_delete_interval_seconds"] = float(query_args["bucket_delete_interval_seconds"])
                 except ValueError:
                     pass
 
@@ -244,6 +260,12 @@ class CleanerConfig:
                 except ValueError:
                     pass
 
+            if "bucket_delete_interval_seconds" in request_data:
+                try:
+                    data["bucket_delete_interval_seconds"] = float(request_data["bucket_delete_interval_seconds"])
+                except ValueError:
+                    pass
+
             if "max_delete" in request_data:
                 val = request_data["max_delete"]
                 data["max_delete"] = int(val) if val is not None else None
@@ -279,6 +301,10 @@ class CleanerConfig:
         if self.age_days < 0:
             raise ValueError(f"age_days must be >= 0, got {self.age_days}")
 
+        if self.age_days < MIN_AGE_DAYS:
+            # Buckets younger than a day may still be in use by running e2e jobs.
+            raise ValueError(f"age_days must be >= {MIN_AGE_DAYS} for scheduled sweeps, got {self.age_days}")
+
         if self.concurrency < 1:
             raise ValueError(f"concurrency must be at least 1, got {self.concurrency}")
 
@@ -290,6 +316,11 @@ class CleanerConfig:
 
         if self.max_runtime_seconds < 1:
             raise ValueError(f"max_runtime_seconds must be at least 1 second, got {self.max_runtime_seconds}")
+
+        if self.bucket_delete_interval_seconds < 0:
+            raise ValueError(
+                f"bucket_delete_interval_seconds must be >= 0, got {self.bucket_delete_interval_seconds}"
+            )
 
         if self.max_delete is not None and self.max_delete < 1:
             raise ValueError(f"max_delete must be at least 1 if specified, got {self.max_delete}")

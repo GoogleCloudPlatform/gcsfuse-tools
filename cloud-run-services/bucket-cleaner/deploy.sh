@@ -39,7 +39,7 @@ APP_NAME="bucket-cleaner"
 REPO_NAME="${REPO_NAME:-gcsfuse-tools}"
 SERVICE_NAME="${SERVICE_NAME:-${APP_NAME}}"
 SCHEDULE_NAME="${SCHEDULE_NAME:-${APP_NAME}-scheduler}"
-CRON_SCHEDULE="${CRON_SCHEDULE:-0 20 * * *}"
+CRON_SCHEDULE="${CRON_SCHEDULE:-0 0 * * *}"
 AGE_DAYS="${AGE_DAYS:-3}"
 
 # Service Accounts
@@ -435,6 +435,8 @@ deploy_cloud_run_service() {
     --no-allow-unauthenticated \
     --timeout 3600s \
     --memory 512Mi \
+    --max-instances 1 \
+    --concurrency 1 \
     --set-env-vars "^|^PROJECTS=${PROJECT_ID}|AGE_DAYS=${AGE_DAYS}|MAX_RUNTIME_SECONDS=1700|DRY_RUN=${DRY_RUN}" \
     --quiet
 

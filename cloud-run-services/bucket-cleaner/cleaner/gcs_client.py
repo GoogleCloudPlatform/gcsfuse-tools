@@ -14,30 +14,63 @@
 
 """Google Cloud Storage API client wrapper supporting multi-project operations."""
 
+from concurrent.futures import ThreadPoolExecutor
 import logging
+import random
 import threading
 import time
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 from urllib.parse import quote
 
 try:
     from google.cloud import storage
+    from google.cloud.storage.retry import DEFAULT_RETRY as _STORAGE_DEFAULT_RETRY
 except ImportError:
     storage = None
+    _STORAGE_DEFAULT_RETRY = None
 
 try:
+    from requests import exceptions as requests_exceptions
     from requests.adapters import HTTPAdapter
 except ImportError:
+    requests_exceptions = None
     HTTPAdapter = None
+
+try:
+    from google.auth import exceptions as auth_exceptions
+except ImportError:
+    auth_exceptions = None
 
 logger = logging.getLogger(__name__)
 
 _OBJECT_DELETE_BATCH_SIZE = 100
-_HTTP_POOL_SIZE = 64
+_HTTP_POOL_SIZE = 128
+_REQUEST_TIMEOUT_SECONDS = 30
+_MAX_API_ATTEMPTS = 5
+_MAX_BUCKET_DELETE_ATTEMPTS = 20
+_RETRYABLE_STATUS_CODES = (408, 429, 500, 502, 503, 504)
+# HNS folder calls take ~1s each, so folder deletes within a bucket run in parallel.
+_FOLDER_OP_PARALLELISM = 8
+_FOLDER_LIST_CAP = 5000
+# Trees with more folders than this, and few top-level folders, use server-side deleteRecursive.
+_SEQUENTIAL_FOLDER_DELETE_LIMIT = 50
+_RECURSIVE_POLL_SECONDS = 5.0
+_MAX_RECURSIVE_POLLS_WITHOUT_DEADLINE = 24
+_RUNNING_LRO_RETRY_SECONDS = 5.0
+# GCS allows roughly one bucket create/delete request every 2 seconds per project.
+DEFAULT_BUCKET_DELETE_INTERVAL_SECONDS = 2.0
 
 
 class RapidCacheAttachedError(Exception):
-    """Raised when a bucket cannot be deleted yet because a Rapid Cache Ultra instance is still attached."""
+    """Bucket cannot be deleted yet because a Rapid Cache Ultra instance is still attached."""
+
+
+class EmptyingTimeoutError(TimeoutError):
+    """Deadline reached while objects still remain in the bucket."""
+
+
+class BucketDeleteDeferredError(Exception):
+    """Bucket deletion is postponed to the next sweep (rate limit, folders, or async operation)."""
 
 
 def _http_status_code(exc: Exception) -> Optional[int]:
@@ -53,15 +86,43 @@ def _http_status_code(exc: Exception) -> Optional[int]:
     return None
 
 
+def _is_retryable(exc: Exception) -> bool:
+    """Return True for throttling, transient server errors, and connection failures."""
+    if isinstance(exc, (EmptyingTimeoutError, BucketDeleteDeferredError, RapidCacheAttachedError)):
+        return False
+    if _http_status_code(exc) in _RETRYABLE_STATUS_CODES:
+        return True
+    if isinstance(exc, ConnectionError):
+        return True
+    if requests_exceptions is not None and isinstance(
+        exc,
+        (
+            requests_exceptions.ConnectionError,
+            requests_exceptions.Timeout,
+            requests_exceptions.ChunkedEncodingError,
+        ),
+    ):
+        return True
+    if auth_exceptions is not None and isinstance(exc, auth_exceptions.TransportError):
+        return True
+    return False
+
+
 def _is_rapid_cache_error(exc: Exception) -> bool:
     """Return True if the error indicates an attached Rapid Cache Ultra instance."""
     msg = str(exc).lower()
-    return "rapid_cache" in msg or "rapid cache" in msg or "bucket_has_rapid_cache" in msg
+    return "rapid_cache" in msg or "rapid cache" in msg
+
+
+def _is_running_lro_error(exc: Exception) -> bool:
+    """Return True if the bucket still has an unfinished long-running operation."""
+    msg = str(exc).lower()
+    return "long-running operation" in msg or "long running operation" in msg or "running_lro" in msg
 
 
 def _is_hns_bucket(bucket: Any) -> bool:
     """Return True if the bucket metadata indicates Hierarchical Namespace is enabled."""
-    if getattr(bucket, "hierarchical_namespace_enabled", False):
+    if getattr(bucket, "hierarchical_namespace_enabled", False) is True:
         return True
     props = getattr(bucket, "_properties", None)
     if isinstance(props, dict):
@@ -71,33 +132,127 @@ def _is_hns_bucket(bucket: Any) -> bool:
     return False
 
 
-def _check_deadline(deadline: Optional[float], bucket_name: str) -> None:
-    """Raise TimeoutError if the per-bucket or sweep deadline has elapsed."""
+def _check_objects_deadline(deadline: Optional[float], bucket_name: str) -> None:
+    """Raise EmptyingTimeoutError if the deadline elapsed while objects still remain."""
     if deadline is not None and time.monotonic() >= deadline:
-        raise TimeoutError(f"Deletion deadline reached while emptying gs://{bucket_name}")
+        raise EmptyingTimeoutError(f"Deadline reached while objects remain in gs://{bucket_name}")
+
+
+def _check_folders_deadline(deadline: Optional[float], bucket_name: str) -> None:
+    """Defer to the next sweep if the deadline elapsed during folder cleanup (OLM can't help)."""
+    if deadline is not None and time.monotonic() >= deadline:
+        raise BucketDeleteDeferredError(f"Deadline reached while deleting folders in gs://{bucket_name}")
+
+
+def _bounded_retry(deadline: Optional[float], cap: float = 60.0) -> Any:
+    """Library retry policy whose total retry time stays within the remaining deadline."""
+    if _STORAGE_DEFAULT_RETRY is None:
+        return None
+    remaining = cap if deadline is None else max(1.0, min(cap, deadline - time.monotonic()))
+    with_timeout = getattr(_STORAGE_DEFAULT_RETRY, "with_timeout", None) or getattr(
+        _STORAGE_DEFAULT_RETRY, "with_deadline", None
+    )
+    return with_timeout(remaining) if with_timeout else _STORAGE_DEFAULT_RETRY
+
+
+def _parent_folder(name: str) -> Optional[str]:
+    """Return the parent folder name ('a/b/' -> 'a/'), or None for a top-level folder."""
+    trimmed = name.rstrip("/")
+    if "/" not in trimmed:
+        return None
+    return trimmed.rsplit("/", 1)[0] + "/"
+
+
+def _depth(name: str) -> int:
+    return name.rstrip("/").count("/")
+
+
+def _run_parallel(func: Callable[[Any], Any], items: List[Any]) -> List[Any]:
+    """Run func over items with bounded parallelism and re-raise the first error."""
+    if len(items) <= 1:
+        return [func(item) for item in items]
+    results: List[Any] = []
+    first_error: Optional[BaseException] = None
+    with ThreadPoolExecutor(max_workers=min(_FOLDER_OP_PARALLELISM, len(items))) as pool:
+        for future in [pool.submit(func, item) for item in items]:
+            try:
+                results.append(future.result())
+            except Exception as exc:  # pylint: disable=broad-except
+                if first_error is None:
+                    first_error = exc
+    if first_error is not None:
+        raise first_error
+    return results
+
+
+class _IntervalRateLimiter:
+    """Thread-safe limiter that spaces calls at least `interval` seconds apart."""
+
+    def __init__(self, interval: float) -> None:
+        self._interval = max(0.0, float(interval))
+        self._next_slot = 0.0
+        self._lock = threading.Lock()
+
+    def acquire(self, deadline: Optional[float]) -> bool:
+        """Wait for the next slot. Returns False (without waiting) if it starts after deadline."""
+        with self._lock:
+            now = time.monotonic()
+            slot = max(now, self._next_slot)
+            if deadline is not None and slot >= deadline:
+                return False
+            self._next_slot = slot + self._interval
+        wait = slot - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        return True
+
+    def penalize(self, seconds: float) -> None:
+        """Push the next slot out after throttling so all workers back off together."""
+        if seconds <= 0:
+            return
+        with self._lock:
+            self._next_slot = max(self._next_slot, time.monotonic() + seconds)
 
 
 class GCSClient:
     """Wrapper around Google Cloud Storage client supporting multi-project operations."""
 
-    def __init__(self, client_factory: Optional[Any] = None) -> None:
+    def __init__(
+        self,
+        client_factory: Optional[Any] = None,
+        bucket_delete_interval_seconds: float = DEFAULT_BUCKET_DELETE_INTERVAL_SECONDS,
+    ) -> None:
         self._client_factory = client_factory or (
             lambda project_id: storage.Client(project=project_id) if storage else None
         )
         self._clients: Dict[str, Any] = {}
         self._clients_lock = threading.Lock()
+        self._delete_interval = max(0.0, float(bucket_delete_interval_seconds))
+        self._delete_limiters: Dict[str, _IntervalRateLimiter] = {}
+        self._stats_lock = threading.Lock()
+        self._stats: Dict[str, int] = {
+            "bucket_delete_throttled": 0,
+            "api_retries": 0,
+            "recursive_folder_deletes": 0,
+            "folders_deleted": 0,
+            "objects_deleted": 0,
+        }
+
+    def stats_snapshot(self) -> Dict[str, int]:
+        """Return a copy of per-sweep API counters."""
+        with self._stats_lock:
+            return dict(self._stats)
+
+    def _bump(self, key: str, amount: int = 1) -> None:
+        with self._stats_lock:
+            self._stats[key] = self._stats.get(key, 0) + amount
 
     def get_client(self, project_id: str) -> Any:
         with self._clients_lock:
             if project_id not in self._clients:
                 if self._client_factory:
                     client = self._client_factory(project_id)
-                    # Size urllib3 connection pool above max concurrency to avoid pool churn.
-                    http_session = getattr(client, "_http", None)
-                    if HTTPAdapter is not None and http_session is not None and hasattr(http_session, "mount"):
-                        adapter = HTTPAdapter(pool_connections=_HTTP_POOL_SIZE, pool_maxsize=_HTTP_POOL_SIZE)
-                        http_session.mount("https://", adapter)
-                        http_session.mount("http://", adapter)
+                    self._size_connection_pool(client)
                     self._clients[project_id] = client
                 if not self._clients.get(project_id):
                     raise RuntimeError(
@@ -105,6 +260,27 @@ class GCSClient:
                         "Ensure 'google-cloud-storage' is installed and GCP credentials are configured."
                     )
             return self._clients[project_id]
+
+    @staticmethod
+    def _size_connection_pool(client: Any) -> None:
+        """Raise the urllib3 pool size above worker concurrency (default pool is 10)."""
+        if HTTPAdapter is None:
+            return
+        try:
+            http_session = client._http
+            existing = http_session.get_adapter("https://storage.googleapis.com")
+        except Exception:  # pylint: disable=broad-except
+            return
+        # Keep custom adapters (for example mTLS) untouched.
+        if type(existing) is HTTPAdapter:  # pylint: disable=unidiomatic-typecheck
+            http_session.mount(
+                "https://",
+                HTTPAdapter(
+                    pool_connections=_HTTP_POOL_SIZE,
+                    pool_maxsize=_HTTP_POOL_SIZE,
+                    max_retries=existing.max_retries,
+                ),
+            )
 
     def _resolve_bucket_client(self, bucket: Any) -> Optional[Any]:
         """Return the storage.Client associated with a Bucket object."""
@@ -115,6 +291,15 @@ class GCSClient:
         if project:
             return self.get_client(project)
         return None
+
+    def _delete_limiter(self, client: Any) -> _IntervalRateLimiter:
+        key = str(getattr(client, "project", None) or "default")
+        with self._clients_lock:
+            limiter = self._delete_limiters.get(key)
+            if limiter is None:
+                limiter = _IntervalRateLimiter(self._delete_interval)
+                self._delete_limiters[key] = limiter
+            return limiter
 
     def list_buckets(self, project_id: str, prefix: str) -> List[Any]:
         """List all buckets in project matching the given prefix."""
@@ -128,52 +313,107 @@ class GCSClient:
         method: str,
         path: str,
         query_params: Optional[Dict[str, Any]] = None,
+        deadline: Optional[float] = None,
     ) -> Any:
-        """Issue an authenticated GCS JSON API v1 request using the storage client's connection."""
+        """Issue a GCS JSON API v1 request, retrying throttling/transient errors with backoff."""
         connection = getattr(client, "_connection", None)
         if connection is None:
             return {}
-        return connection.api_request(
-            method=method,
-            path=path,
-            query_params=query_params or {},
-        )
+        for attempt in range(_MAX_API_ATTEMPTS):
+            try:
+                return connection.api_request(
+                    method=method,
+                    path=path,
+                    query_params=dict(query_params or {}),
+                    timeout=_REQUEST_TIMEOUT_SECONDS,
+                )
+            except Exception as exc:
+                if attempt == _MAX_API_ATTEMPTS - 1 or not _is_retryable(exc):
+                    raise
+                backoff = min(2.0 ** attempt, 16.0) * (0.5 + random.random() / 2)
+                if deadline is not None and time.monotonic() + backoff >= deadline:
+                    raise
+                self._bump("api_retries")
+                time.sleep(backoff)
+        return {}
 
-    def _delete_all_objects(self, bucket: Any, deadline: Optional[float] = None) -> int:
-        """Manually empty all objects (including non-current versions) in batches of 100.
+    def _list_resource_names(
+        self,
+        client: Any,
+        path: str,
+        deadline: Optional[float],
+        extra: Optional[Dict[str, Any]] = None,
+        max_items: Optional[int] = None,
+    ) -> Optional[List[str]]:
+        """List 'name' fields of a paginated collection; None if unsupported for this bucket.
+
+        Stops early once max_items names were collected (the result is then truncated).
+        """
+        names: List[str] = []
+        page_token: Optional[str] = None
+        while True:
+            _check_folders_deadline(deadline, path)
+            params: Dict[str, Any] = {"pageSize": 1000, **(extra or {})}
+            if page_token:
+                params["pageToken"] = page_token
+            try:
+                resp = self._api_request(client, "GET", path, query_params=params, deadline=deadline)
+            except Exception as exc:
+                # Flat buckets answer 409/400 on the folders API.
+                if _http_status_code(exc) in (400, 404, 409, 412):
+                    return None
+                raise
+            for item in (resp or {}).get("items", []):
+                name = item.get("name")
+                if name:
+                    names.append(name)
+            page_token = (resp or {}).get("nextPageToken")
+            if not page_token or (max_items is not None and len(names) >= max_items):
+                return names
+
+    def _delete_all_objects(
+        self, bucket: Any, client: Any, deadline: Optional[float], root_only: bool = False
+    ) -> int:
+        """Manually empty objects (all versions) in batches of 100.
 
         Avoids google-cloud-storage's 256-object cap on bucket.delete(force=True).
+        With root_only, only top-level objects are listed (folders are deleted server-side).
         """
-        client = self._resolve_bucket_client(bucket)
-        if client is None:
-            return 0
-
         total_deleted = 0
         batch: List[Any] = []
 
         def _flush_batch(blobs_to_delete: List[Any]) -> int:
-            if not blobs_to_delete:
-                return 0
-            _check_deadline(deadline, bucket.name)
+            _check_objects_deadline(deadline, bucket.name)
             try:
                 with client.batch():
                     for blob in blobs_to_delete:
                         blob.delete(client=client)
-            except Exception as batch_err:
-                if _http_status_code(batch_err) == 404:
-                    # Fall back to per-blob deletion ignoring already-deleted objects.
-                    bucket.delete_blobs(
-                        blobs_to_delete,
-                        on_error=lambda _b: None,
-                        client=client,
-                        preserve_generation=True,
-                    )
-                else:
-                    raise
+                return len(blobs_to_delete)
+            except Exception as batch_err:  # pylint: disable=broad-except
+                # Batch sub-requests are not retried; redo per object with bounded retries,
+                # ignoring objects that are already gone.
+                logger.info("Batch delete on gs://%s failed (%s); retrying per object.", bucket.name, batch_err)
+            for blob in blobs_to_delete:
+                _check_objects_deadline(deadline, bucket.name)
+                try:
+                    blob.delete(client=client, timeout=_REQUEST_TIMEOUT_SECONDS, retry=_bounded_retry(deadline))
+                except Exception as exc:
+                    if _http_status_code(exc) != 404:
+                        raise
             return len(blobs_to_delete)
 
-        for blob in client.list_blobs(bucket, versions=True, page_size=1000):
-            _check_deadline(deadline, bucket.name)
+        list_kwargs: Dict[str, Any] = {
+            "versions": True,
+            "page_size": 1000,
+            "fields": "items(name,generation),nextPageToken",
+            "timeout": _REQUEST_TIMEOUT_SECONDS,
+            "retry": _bounded_retry(deadline),
+        }
+        if root_only:
+            list_kwargs["delimiter"] = "/"
+
+        for blob in client.list_blobs(bucket, **list_kwargs):
+            _check_objects_deadline(deadline, bucket.name)
             batch.append(blob)
             if len(batch) >= _OBJECT_DELETE_BATCH_SIZE:
                 total_deleted += _flush_batch(batch)
@@ -183,53 +423,27 @@ class GCSClient:
             total_deleted += _flush_batch(batch)
 
         if total_deleted > 0:
+            self._bump("objects_deleted", total_deleted)
             logger.info("Deleted %d objects from gs://%s", total_deleted, bucket.name)
         return total_deleted
 
-    def _delete_managed_folders(self, bucket: Any, deadline: Optional[float] = None) -> int:
+    def _delete_managed_folders(self, bucket: Any, client: Any, deadline: Optional[float]) -> int:
         """Delete all managed folders in the bucket deepest-first."""
-        client = self._resolve_bucket_client(bucket)
-        if client is None or getattr(client, "_connection", None) is None:
+        names = self._list_resource_names(client, f"/b/{bucket.name}/managedFolders", deadline)
+        if not names:
             return 0
 
-        folder_names: List[str] = []
-        page_token: Optional[str] = None
-        while True:
-            _check_deadline(deadline, bucket.name)
-            params: Dict[str, Any] = {}
-            if page_token:
-                params["pageToken"] = page_token
-            try:
-                resp = self._api_request(
-                    client, "GET", f"/b/{bucket.name}/managedFolders", query_params=params
-                )
-            except Exception as exc:
-                if _http_status_code(exc) in (400, 404, 412):
-                    return 0
-                raise
-            for item in (resp or {}).get("items", []):
-                name = item.get("name")
-                if name:
-                    folder_names.append(name)
-            page_token = (resp or {}).get("nextPageToken")
-            if not page_token:
-                break
-
-        if not folder_names:
-            return 0
-
-        # Delete child managed folders before parent folders.
-        folder_names.sort(key=lambda n: n.rstrip("/").count("/"), reverse=True)
+        names.sort(key=_depth, reverse=True)
         deleted = 0
-        for name in folder_names:
-            _check_deadline(deadline, bucket.name)
-            encoded = quote(name, safe="")
+        for name in names:
+            _check_folders_deadline(deadline, bucket.name)
             try:
                 self._api_request(
                     client,
                     "DELETE",
-                    f"/b/{bucket.name}/managedFolders/{encoded}",
+                    f"/b/{bucket.name}/managedFolders/{quote(name, safe='')}",
                     query_params={"allowNonEmpty": "true"},
+                    deadline=deadline,
                 )
                 deleted += 1
             except Exception as exc:
@@ -237,82 +451,131 @@ class GCSClient:
                     continue
                 raise
 
-        if deleted > 0:
-            logger.info("Deleted %d managed folders from gs://%s", deleted, bucket.name)
+        logger.info("Deleted %d managed folders from gs://%s", deleted, bucket.name)
         return deleted
 
-    def _delete_hns_folders(self, bucket: Any, deadline: Optional[float] = None) -> int:
-        """Delete all Hierarchical Namespace (HNS) folders in the bucket deepest-first."""
-        client = self._resolve_bucket_client(bucket)
-        if client is None or getattr(client, "_connection", None) is None:
-            return 0
+    def _start_recursive_folder_delete(
+        self, bucket: Any, client: Any, roots: List[str], deadline: Optional[float]
+    ) -> int:
+        """Start server-side deleteRecursive operations on folders (deletes nested content)."""
 
-        folder_names: List[str] = []
-        page_token: Optional[str] = None
-        while True:
-            _check_deadline(deadline, bucket.name)
-            params: Dict[str, Any] = {}
-            if page_token:
-                params["pageToken"] = page_token
+        def _start_one(name: str) -> int:
+            _check_folders_deadline(deadline, bucket.name)
             try:
-                resp = self._api_request(
-                    client, "GET", f"/b/{bucket.name}/folders", query_params=params
+                self._api_request(
+                    client,
+                    "POST",
+                    f"/b/{bucket.name}/folders/{quote(name, safe='')}/deleteRecursive",
+                    deadline=deadline,
                 )
-            except Exception as exc:
-                if _http_status_code(exc) in (400, 404, 412):
-                    return 0
-                raise
-            for item in (resp or {}).get("items", []):
-                name = item.get("name")
-                if name:
-                    folder_names.append(name)
-            page_token = (resp or {}).get("nextPageToken")
-            if not page_token:
-                break
-
-        if not folder_names:
-            return 0
-
-        # Delete deepest child folders first so parent deletions succeed cleanly.
-        folder_names.sort(key=lambda n: n.rstrip("/").count("/"), reverse=True)
-        deleted = 0
-        for name in folder_names:
-            _check_deadline(deadline, bucket.name)
-            encoded = quote(name, safe="")
-            try:
-                self._api_request(client, "DELETE", f"/b/{bucket.name}/folders/{encoded}")
-                deleted += 1
+                return 1
             except Exception as exc:
                 code = _http_status_code(exc)
                 if code == 404:
-                    continue
-                if code == 409:
-                    # Fallback to server-side recursive folder delete if non-empty.
-                    try:
-                        self._api_request(
-                            client, "POST", f"/b/{bucket.name}/folders/{encoded}/deleteRecursive"
-                        )
-                        deleted += 1
-                        continue
-                    except Exception as rec_exc:
-                        if _http_status_code(rec_exc) == 404:
-                            continue
-                        raise
+                    return 0
+                if code in (409, 412):
+                    # An earlier recursive delete on this folder is still running.
+                    return 1
                 raise
 
-        if deleted > 0:
-            logger.info("Deleted %d HNS folders from gs://%s", deleted, bucket.name)
-        return deleted
+        started = sum(_run_parallel(_start_one, roots))
+        if started:
+            self._bump("recursive_folder_deletes", started)
+            logger.info("Started recursive delete of %d folders on gs://%s", started, bucket.name)
+        return started
 
-    def _disable_rapid_caches(self, bucket: Any) -> List[str]:
-        """List attached Rapid Cache Ultra instances and trigger async disable for active ones.
+    def _delete_folders_by_level(
+        self, bucket: Any, client: Any, folders: List[str], deadline: Optional[float]
+    ) -> bool:
+        """Delete HNS folders deepest level first, in parallel within a level.
 
-        Returns a list of cache status strings for all attached caches, or empty list if none.
+        Returns True if a recursive delete had to be started for a non-empty folder.
         """
-        client = self._resolve_bucket_client(bucket)
-        if client is None or getattr(client, "_connection", None) is None:
-            return []
+        levels: Dict[int, List[str]] = {}
+        for name in folders:
+            levels.setdefault(_depth(name), []).append(name)
 
+        def _delete_one(name: str) -> str:
+            _check_folders_deadline(deadline, bucket.name)
+            try:
+                self._api_request(
+                    client, "DELETE", f"/b/{bucket.name}/folders/{quote(name, safe='')}", deadline=deadline
+                )
+                return "deleted"
+            except Exception as exc:
+                code = _http_status_code(exc)
+                if code == 404:
+                    return "gone"
+                if code == 409:
+                    # Folder still has content; let the server remove it recursively.
+                    started = self._start_recursive_folder_delete(bucket, client, [name], deadline)
+                    return "recursive" if started else "gone"
+                raise
+
+        outcomes: List[str] = []
+        for depth in sorted(levels, reverse=True):
+            outcomes.extend(_run_parallel(_delete_one, levels[depth]))
+        deleted = outcomes.count("deleted")
+        if deleted:
+            self._bump("folders_deleted", deleted)
+            logger.info("Deleted %d HNS folders from gs://%s", deleted, bucket.name)
+        return "recursive" in outcomes
+
+    def _wait_for_folders_gone(self, bucket: Any, client: Any, deadline: Optional[float]) -> None:
+        """Poll until recursive folder deletes finish; defer to the next sweep at the deadline."""
+        polls = 0
+        while True:
+            resp = self._api_request(
+                client, "GET", f"/b/{bucket.name}/folders", query_params={"pageSize": 1}, deadline=deadline
+            )
+            if not (resp or {}).get("items"):
+                return
+            polls += 1
+            out_of_time = (
+                deadline is not None and time.monotonic() + _RECURSIVE_POLL_SECONDS >= deadline
+            ) or (deadline is None and polls >= _MAX_RECURSIVE_POLLS_WITHOUT_DEADLINE)
+            if out_of_time:
+                raise BucketDeleteDeferredError(
+                    f"Recursive folder delete still running on gs://{bucket.name}; next sweep deletes the bucket"
+                )
+            time.sleep(_RECURSIVE_POLL_SECONDS)
+
+    def _empty_hns_bucket(self, bucket: Any, client: Any, deadline: Optional[float]) -> None:
+        """Empty an HNS/zonal bucket: objects, managed folders, and folders."""
+        folders = (
+            self._list_resource_names(client, f"/b/{bucket.name}/folders", deadline, max_items=_FOLDER_LIST_CAP)
+            or []
+        )
+        truncated = len(folders) >= _FOLDER_LIST_CAP
+        if truncated:
+            roots = self._list_resource_names(
+                client, f"/b/{bucket.name}/folders", deadline, extra={"delimiter": "/"}
+            ) or []
+        else:
+            known = set(folders)
+            roots = [name for name in folders if _parent_folder(name) not in known]
+
+        use_recursive = truncated or (
+            len(folders) > _SEQUENTIAL_FOLDER_DELETE_LIMIT and len(roots) * 4 <= len(folders)
+        )
+        if use_recursive:
+            # Deep trees: the server deletes nested folders and objects; root objects remain for us.
+            self._delete_managed_folders(bucket, client, deadline)
+            self._start_recursive_folder_delete(bucket, client, roots, deadline)
+            self._delete_all_objects(bucket, client, deadline, root_only=True)
+            self._wait_for_folders_gone(bucket, client, deadline)
+            return
+
+        self._delete_all_objects(bucket, client, deadline)
+        self._delete_managed_folders(bucket, client, deadline)
+        if folders and self._delete_folders_by_level(bucket, client, folders, deadline):
+            self._wait_for_folders_gone(bucket, client, deadline)
+
+    def _attached_rapid_caches(self, bucket: Any, client: Any, deadline: Optional[float]) -> List[str]:
+        """List Rapid Cache Ultra instances and request an async disable for active ones.
+
+        Returns a status string per attached cache, or an empty list if none are attached.
+        """
         caches: List[Dict[str, Any]] = []
         page_token: Optional[str] = None
         while True:
@@ -321,9 +584,10 @@ class GCSClient:
                 params["pageToken"] = page_token
             try:
                 resp = self._api_request(
-                    client, "GET", f"/b/{bucket.name}/rapidCaches", query_params=params
+                    client, "GET", f"/b/{bucket.name}/rapidCaches", query_params=params, deadline=deadline
                 )
             except Exception as exc:
+                # Buckets without Rapid Cache answer 400 ("Rapid Cache feature is disabled").
                 if _http_status_code(exc) in (400, 404):
                     return []
                 raise
@@ -341,10 +605,12 @@ class GCSClient:
             if state == "disabled":
                 statuses.append(f"{cache_id}(disabled)")
                 continue
-            encoded = quote(str(cache_id), safe="")
             try:
                 self._api_request(
-                    client, "POST", f"/b/{bucket.name}/rapidCaches/{encoded}/disable"
+                    client,
+                    "POST",
+                    f"/b/{bucket.name}/rapidCaches/{quote(str(cache_id), safe='')}/disable",
+                    deadline=deadline,
                 )
                 logger.info(
                     "Triggered async Rapid Cache disable on gs://%s/%s (was %s)",
@@ -360,54 +626,91 @@ class GCSClient:
                     raise
         return statuses
 
-    def delete_bucket(
-        self, bucket: Any, force: bool = True, deadline: Optional[float] = None
-    ) -> None:
+    def _raise_if_rapid_cache_attached(self, bucket: Any, client: Any, deadline: Optional[float]) -> None:
+        """Raise RapidCacheAttachedError if an RCU cache is attached (requesting disable first)."""
+        try:
+            caches = self._attached_rapid_caches(bucket, client, deadline)
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning("Could not check Rapid Caches on gs://%s: %s", bucket.name, exc)
+            return
+        if caches:
+            raise RapidCacheAttachedError(f"RCU cache(s) still attached on gs://{bucket.name}: {', '.join(caches)}")
+
+    def _delete_empty_bucket(self, bucket: Any, client: Any, deadline: Optional[float]) -> None:
+        """Delete the bucket within the per-project rate limit, retrying transient errors."""
+        limiter = self._delete_limiter(client)
+        for _ in range(_MAX_BUCKET_DELETE_ATTEMPTS):
+            if not limiter.acquire(deadline):
+                raise BucketDeleteDeferredError(
+                    f"No bucket-delete slot before the deadline for gs://{bucket.name} (rate limit)"
+                )
+            try:
+                bucket.delete(force=False, timeout=_REQUEST_TIMEOUT_SECONDS, retry=None)
+                return
+            except Exception as exc:
+                if _http_status_code(exc) == 404:
+                    return
+                if _is_running_lro_error(exc):
+                    # A recursive folder delete is finishing; retry shortly or defer.
+                    if deadline is not None and time.monotonic() + _RUNNING_LRO_RETRY_SECONDS >= deadline:
+                        raise BucketDeleteDeferredError(
+                            f"gs://{bucket.name} still has a running operation; next sweep deletes it"
+                        ) from exc
+                    time.sleep(_RUNNING_LRO_RETRY_SECONDS)
+                    continue
+                if not _is_retryable(exc):
+                    raise
+                if _http_status_code(exc) == 429:
+                    self._bump("bucket_delete_throttled")
+                limiter.penalize(self._delete_interval * 2)
+        raise BucketDeleteDeferredError(f"Bucket delete kept failing transiently for gs://{bucket.name}")
+
+    def delete_bucket(self, bucket: Any, force: bool = True, deadline: Optional[float] = None) -> None:
         """Empty and delete a bucket of any type (flat, HNS, zonal, or RCU).
 
-        For RCU buckets with an attached cache, empties objects/folders, triggers
-        asynchronous cache disable if still active, and raises RapidCacheAttachedError
-        so a subsequent sweep deletes the bucket once GCS detaches the cache.
+        Raises:
+          RapidCacheAttachedError: an RCU cache is still attached (disable was requested if needed).
+          BucketDeleteDeferredError: retry next sweep (rate limit, folders, or running operation).
+          EmptyingTimeoutError: deadline hit while objects remain.
         """
-        _check_deadline(deadline, bucket.name)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise BucketDeleteDeferredError(f"Deadline reached before starting gs://{bucket.name}")
+
+        client = self._resolve_bucket_client(bucket)
+        if client is None:
+            raise RuntimeError(f"No storage client available for gs://{bucket.name}")
         is_hns = _is_hns_bucket(bucket)
 
+        if is_hns:
+            # RCU buckets are HNS. Request the (hours-long) cache disable before doing other work.
+            self._raise_if_rapid_cache_attached(bucket, client, deadline)
+
         if force:
-            self._delete_all_objects(bucket, deadline=deadline)
-            self._delete_managed_folders(bucket, deadline=deadline)
             if is_hns:
-                self._delete_hns_folders(bucket, deadline=deadline)
+                self._empty_hns_bucket(bucket, client, deadline)
+            else:
+                self._delete_all_objects(bucket, client, deadline)
+                self._delete_managed_folders(bucket, client, deadline)
 
-        _check_deadline(deadline, bucket.name)
         try:
-            bucket.delete(force=False)
-            return
+            self._delete_empty_bucket(bucket, client, deadline)
+        except (BucketDeleteDeferredError, RapidCacheAttachedError):
+            raise
         except Exception as exc:
-            code = _http_status_code(exc)
-            if code == 404:
-                return
-
-            if code == 409 or _is_rapid_cache_error(exc):
-                caches = self._disable_rapid_caches(bucket)
-                if caches:
-                    raise RapidCacheAttachedError(
-                        f"RCU cache(s) still attached on gs://{bucket.name}: {', '.join(caches)}"
-                    ) from exc
-
-                # If HNS flag was omitted in list metadata, attempt HNS folder cleanup and retry once.
-                if force and not is_hns and self._delete_hns_folders(bucket, deadline=deadline) > 0:
-                    _check_deadline(deadline, bucket.name)
-                    try:
-                        bucket.delete(force=False)
-                        return
-                    except Exception as retry_exc:
-                        if _http_status_code(retry_exc) == 404:
-                            return
-                        raise
+            if _is_rapid_cache_error(exc):
+                self._raise_if_rapid_cache_attached(bucket, client, deadline)
+            if force and not is_hns and _http_status_code(exc) == 409:
+                # HNS flag may be missing from list metadata; clean folders and retry once.
+                folders = self._list_resource_names(client, f"/b/{bucket.name}/folders", deadline)
+                if folders:
+                    self._raise_if_rapid_cache_attached(bucket, client, deadline)
+                    self._empty_hns_bucket(bucket, client, deadline)
+                    self._delete_empty_bucket(bucket, client, deadline)
+                    return
             raise
 
     def apply_lifecycle_rule(self, bucket: Any, age_days: Union[int, float] = 1) -> None:
-        """Apply an Object Lifecycle Management (OLM) rule to auto-delete objects."""
+        """Apply an Object Lifecycle Management (OLM) rule so GCS deletes leftover objects."""
         days_int = max(1, int(round(age_days)))
         rule = {
             "action": {"type": "Delete"},
@@ -419,5 +722,5 @@ class GCSClient:
             return
         existing_rules.append(rule)
         bucket.lifecycle_rules = existing_rules
-        bucket.patch()
+        bucket.patch(timeout=15)
         logger.info("Applied fallback %d-day OLM deletion rule to gs://%s", days_int, bucket.name)

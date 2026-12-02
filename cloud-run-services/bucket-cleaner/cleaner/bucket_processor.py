@@ -22,14 +22,29 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from cleaner.config import CleanerConfig
-from cleaner.gcs_client import GCSClient, RapidCacheAttachedError, storage
+from cleaner.gcs_client import (
+    BucketDeleteDeferredError,
+    EmptyingTimeoutError,
+    GCSClient,
+    RapidCacheAttachedError,
+    _http_status_code,
+)
 
 try:
     from google.cloud import bigquery
+    from google.cloud.bigquery.retry import DEFAULT_RETRY as _BQ_DEFAULT_RETRY
 except ImportError:
     bigquery = None
+    _BQ_DEFAULT_RETRY = None
 
 logger = logging.getLogger(__name__)
+
+# Extra wait beyond the per-bucket deadline before treating a delete call as hung.
+_HARD_TIMEOUT_GRACE_SECONDS = 30.0
+# Skip the OLM fallback this close to the sweep deadline so the sweep returns in time.
+_OLM_MIN_REMAINING_SECONDS = 30.0
+_BQ_TIMEOUT_SECONDS = 15
+_BQ_RETRY_DEADLINE_SECONDS = 30
 
 _PROTECTED_LABEL_KEYS = ("keep", "do_not_delete", "do-not-delete")
 _TRUTHY_LABEL_VALUES = ("true", "1", "yes")
@@ -155,6 +170,23 @@ class BucketProcessor:
             total_deleted += proj_data["deleted_count"]
 
         overall_summary["elapsed_seconds"] = round(time.monotonic() - sweep_start, 2)
+        stats_fn = getattr(self.client, "stats_snapshot", None)
+        client_stats = stats_fn() if callable(stats_fn) else None
+        overall_summary["client_stats"] = client_stats if isinstance(client_stats, dict) else {}
+
+        logger.info(
+            "Bucket Cleaner sweep finished in %.1fs: deleted=%d rcu_disabling=%d olm=%d deferred=%d "
+            "failed=%d eligible=%d time_budget_reached=%s client_stats=%s",
+            overall_summary["elapsed_seconds"],
+            overall_summary["deleted_count"],
+            overall_summary["rcu_disabling_count"],
+            overall_summary["olm_count"],
+            overall_summary["deferred_count"],
+            overall_summary["failed_count"],
+            overall_summary["total_eligible"],
+            overall_summary["time_budget_reached"],
+            overall_summary["client_stats"],
+        )
 
         project_error_count = sum(1 for p in project_results.values() if p.get("error"))
         status = "success"
@@ -186,7 +218,7 @@ class BucketProcessor:
             logger.info(line)
         logger.info("==========================================")
 
-        if self.config.enable_bq_logging:
+        if self.config.enable_bq_logging and not self.config.dry_run:
             self._record_metrics_to_bigquery(now_utc, project_results)
 
         return {
@@ -227,7 +259,14 @@ class BucketProcessor:
 
         try:
             client = bigquery.Client(project=self.config.bq_project)
-            errors = client.insert_rows_json(table_id, rows_to_insert)
+            insert_kwargs: Dict[str, Any] = {"timeout": _BQ_TIMEOUT_SECONDS}
+            if _BQ_DEFAULT_RETRY is not None:
+                with_timeout = getattr(_BQ_DEFAULT_RETRY, "with_timeout", None) or getattr(
+                    _BQ_DEFAULT_RETRY, "with_deadline", None
+                )
+                if with_timeout is not None:
+                    insert_kwargs["retry"] = with_timeout(_BQ_RETRY_DEADLINE_SECONDS)
+            errors = client.insert_rows_json(table_id, rows_to_insert, **insert_kwargs)
             if not errors:
                 logger.info("Successfully recorded %d metrics rows to BigQuery table: %s", len(rows_to_insert), table_id)
             else:
@@ -346,23 +385,47 @@ class BucketProcessor:
         counter_lock = threading.Lock()
         completed_count = 0
 
-        # Dedicated executor for bucket deletion calls to enforce per-bucket timeout
-        deleter_executor = ThreadPoolExecutor(max_workers=self.config.concurrency)
+        # Dedicated executor so a hung API call cannot hold a worker past its deadline. It is
+        # twice the worker count so a few stuck calls cannot starve new buckets.
+        deleter_executor = ThreadPoolExecutor(max_workers=2 * self.config.concurrency)
+
+        def _timed_delete(bucket: Any, timeout_seconds: float) -> None:
+            """Run delete_bucket with a deadline measured from when the call actually starts."""
+            start = time.monotonic()
+            deadline = start + timeout_seconds
+            if sweep_deadline is not None:
+                deadline = min(deadline, sweep_deadline)
+            self.client.delete_bucket(bucket, force=True, deadline=deadline)
+
+        def _olm_fallback(bucket: Any, b_name: str, reason: str) -> Tuple[str, str, Optional[str]]:
+            """Apply the 1-day OLM rule when objects remain; a 404 means the bucket is already gone."""
+            if not self.config.apply_olm_fallback:
+                return "failed", b_name, reason
+            if sweep_deadline is not None and sweep_deadline - time.monotonic() < _OLM_MIN_REMAINING_SECONDS:
+                return "budget", b_name, f"{reason} (OLM skipped: sweep time budget nearly used)"
+            try:
+                self.client.apply_lifecycle_rule(bucket, age_days=1)
+                return "olm", b_name, f"{reason} (Fallback 1-day OLM rule applied)"
+            except Exception as olm_err:
+                if _http_status_code(olm_err) == 404:
+                    return "deleted", b_name, None
+                return "failed", b_name, f"{reason} (OLM fallback failed: {olm_err})"
 
         def _delete_worker(bucket: Any) -> Tuple[str, str, Optional[str]]:
             """Returns (status, bucket_name, error_message).
 
             status is one of:
-            - 'deleted': Bucket was successfully deleted directly.
-            - 'rcu_disabling': RCU cache disable triggered or in progress; next sweep will delete.
-            - 'deferred': Sweep time budget reached before starting this bucket.
-            - 'olm': Deletion failed/timed out, and 1-day OLM lifecycle rule was applied.
-            - 'failed': Both deletion and OLM fallback failed.
+            - 'deleted': Bucket was deleted (or was already gone).
+            - 'rcu_disabling': RCU cache disable triggered or in progress; a later sweep deletes it.
+            - 'deferred': Retry next sweep (bucket-delete rate limit, recursive folder delete, hang).
+            - 'budget': Sweep time budget reached before this bucket started.
+            - 'olm': Objects remained after the per-bucket timeout; 1-day OLM rule applied.
+            - 'failed': Deletion and the OLM fallback both failed.
             """
             b_name = bucket.name
             now_mono = time.monotonic()
             if sweep_deadline is not None and now_mono >= sweep_deadline:
-                return "deferred", b_name, None
+                return "budget", b_name, None
 
             if self.config.dry_run:
                 return "deleted", b_name, None
@@ -373,41 +436,32 @@ class BucketProcessor:
                 else float(self.config.bucket_delete_timeout)
             )
             effective_timeout = min(float(self.config.bucket_delete_timeout), remaining_budget)
-            bucket_deadline = now_mono + effective_timeout
 
-            delete_future = None
+            delete_future = deleter_executor.submit(_timed_delete, bucket, effective_timeout)
             try:
-                delete_future = deleter_executor.submit(
-                    self.client.delete_bucket, bucket, force=True, deadline=bucket_deadline
-                )
-                delete_future.result(timeout=effective_timeout + 5.0)
+                delete_future.result(timeout=effective_timeout + _HARD_TIMEOUT_GRACE_SECONDS)
                 return "deleted", b_name, None
             except RapidCacheAttachedError as rcu_err:
                 logger.info("Deferring gs://%s until Rapid Cache detaches: %s", b_name, rcu_err)
                 return "rcu_disabling", b_name, str(rcu_err)
+            except BucketDeleteDeferredError as defer_err:
+                logger.info("Deferring gs://%s to the next sweep: %s", b_name, defer_err)
+                if sweep_deadline is not None and time.monotonic() >= sweep_deadline:
+                    return "budget", b_name, str(defer_err)
+                return "deferred", b_name, str(defer_err)
+            except EmptyingTimeoutError as empty_err:
+                # Near the end of the sweep the per-bucket timeout shrinks to the remaining budget.
+                log = logger.warning if effective_timeout >= self.config.bucket_delete_timeout else logger.info
+                log("Emptying gs://%s did not finish within %ds: %s", b_name, int(effective_timeout), empty_err)
+                return _olm_fallback(bucket, b_name, f"Emptying timed out after {int(effective_timeout)}s")
             except Exception as del_err:
-                if delete_future is not None:
+                if isinstance(del_err, TimeoutError) and not delete_future.done():
+                    # The call is stuck in the deleter thread; its state is unknown, so do not apply OLM.
                     delete_future.cancel()
-                if isinstance(del_err, TimeoutError) or type(del_err).__name__ == "TimeoutError":
-                    if sweep_deadline is not None and time.monotonic() >= sweep_deadline:
-                        logger.info("Sweep time budget reached during gs://%s; deferring to next run.", b_name)
-                        return "deferred", b_name, None
-                    err_str = (
-                        f"Deletion timed out after {int(effective_timeout)}s on gs://{b_name} "
-                        "(large bucket with many objects); applying OLM fallback."
-                    )
-                    logger.warning(err_str)
-                else:
-                    err_str = str(del_err)
-                    logger.warning("Deletion failed for gs://%s: %s", b_name, err_str)
-
-                if self.config.apply_olm_fallback:
-                    try:
-                        self.client.apply_lifecycle_rule(bucket, age_days=1)
-                        return "olm", b_name, f"{err_str} (Fallback 1-day OLM rule applied)"
-                    except Exception as olm_err:
-                        err_str += f" (OLM fallback failed: {olm_err})"
-                return "failed", b_name, err_str
+                    logger.warning("Delete call for gs://%s is still running; deferring to next sweep.", b_name)
+                    return "deferred", b_name, "delete call did not return before the hard timeout"
+                logger.warning("Deletion failed for gs://%s: %s", b_name, del_err)
+                return _olm_fallback(bucket, b_name, str(del_err))
 
         try:
             with ThreadPoolExecutor(max_workers=self.config.concurrency) as executor:
@@ -423,9 +477,10 @@ class BucketProcessor:
                             deleted_buckets.append(name)
                         elif status == "rcu_disabling":
                             rcu_disabling_buckets.append(name)
-                        elif status == "deferred":
+                        elif status in ("deferred", "budget"):
                             deferred_count += 1
-                            time_budget_reached = True
+                            if status == "budget":
+                                time_budget_reached = True
                         elif status == "olm":
                             olm_buckets.append(name)
                         else:
