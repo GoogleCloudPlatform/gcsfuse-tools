@@ -19,7 +19,7 @@ import os
 import sys
 import types
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 
 def _setup_offline_mock_modules() -> None:
@@ -103,7 +103,7 @@ if _PACKAGE_ROOT not in sys.path:
     sys.path.insert(0, _PACKAGE_ROOT)
 
 from cleaner.config import CleanerConfig
-from cleaner.gcs_client import GCSClient
+from cleaner.gcs_client import GCSClient, RapidCacheAttachedError
 from cleaner.bucket_processor import BucketProcessor
 from cleaner.service import process_request
 import main
@@ -125,6 +125,7 @@ class TestCleanerConfig(unittest.TestCase):
         self.assertEqual(config.bq_dataset, "bucket_cleaner_metrics")
         self.assertEqual(config.bq_table, "daily_metrics")
         self.assertTrue(config.enable_bq_logging)
+        self.assertEqual(config.max_runtime_seconds, 1700)
 
     def test_from_request_json(self):
         req = {
@@ -184,6 +185,9 @@ class TestCleanerConfig(unittest.TestCase):
         with self.assertRaises(ValueError):
             CleanerConfig(bucket_delete_timeout=0).validate()
 
+        with self.assertRaises(ValueError):
+            CleanerConfig(max_runtime_seconds=0).validate()
+
 
 class TestBucketProcessor(unittest.TestCase):
     """Unit tests for BucketProcessor discovery, age filtering, and deletion."""
@@ -193,10 +197,11 @@ class TestBucketProcessor(unittest.TestCase):
         self.old_time = self.now - datetime.timedelta(days=4)  # Eligible (> 3 days)
         self.new_time = self.now - datetime.timedelta(days=1)  # Ineligible (< 3 days)
 
-    def _create_mock_bucket(self, name: str, created_at: datetime.datetime):
+    def _create_mock_bucket(self, name: str, created_at: datetime.datetime, labels=None):
         b = MagicMock()
         b.name = name
         b.time_created = created_at
+        b.labels = labels or {}
         return b
 
     def test_age_filtering_and_deletion(self):
@@ -222,8 +227,8 @@ class TestBucketProcessor(unittest.TestCase):
 
         # Ensure delete_bucket was called only on old buckets
         self.assertEqual(mock_gcs_client.delete_bucket.call_count, 2)
-        mock_gcs_client.delete_bucket.assert_any_call(b_old_1, force=True)
-        mock_gcs_client.delete_bucket.assert_any_call(b_old_2, force=True)
+        mock_gcs_client.delete_bucket.assert_any_call(b_old_1, force=True, deadline=ANY)
+        mock_gcs_client.delete_bucket.assert_any_call(b_old_2, force=True, deadline=ANY)
 
     def test_dry_run_mode(self):
         mock_gcs_client = MagicMock(spec=GCSClient)
@@ -334,6 +339,171 @@ class TestBucketProcessor(unittest.TestCase):
         # Second argument is project_results dict with 2 projects
         self.assertIn("gcs-fuse-test", args[1])
         self.assertIn("gcs-fuse-test-ml", args[1])
+
+    def test_protected_labels_are_skipped(self):
+        mock_gcs_client = MagicMock(spec=GCSClient)
+        b_keep = self._create_mock_bucket("gcsfuse-e2e-keep", self.old_time, labels={"keep": "true"})
+        b_dnd = self._create_mock_bucket("gcsfuse-e2e-dnd", self.old_time, labels={"do_not_delete": "true"})
+        b_delete = self._create_mock_bucket("gcsfuse-e2e-del", self.old_time, labels={"keep": "false"})
+        mock_gcs_client.list_buckets.return_value = [b_keep, b_dnd, b_delete]
+
+        config = CleanerConfig(projects=["test-proj"], age_days=3, dry_run=False, enable_bq_logging=False)
+        processor = BucketProcessor(config=config, gcs_client=mock_gcs_client)
+        result = processor.process_all_projects()
+
+        self.assertEqual(result["summary"]["deleted_count"], 1)
+        self.assertEqual(result["summary"]["protected_skipped_count"], 2)
+        self.assertEqual(result["summary"]["skipped_count"], 2)
+        mock_gcs_client.delete_bucket.assert_called_once_with(b_delete, force=True, deadline=ANY)
+
+    def test_rcu_disabling_not_treated_as_failure_or_olm(self):
+        mock_gcs_client = MagicMock(spec=GCSClient)
+        b_rcu = self._create_mock_bucket("gcsfuse-e2e-ops-rcu-123", self.old_time)
+        mock_gcs_client.list_buckets.return_value = [b_rcu]
+        mock_gcs_client.delete_bucket.side_effect = RapidCacheAttachedError("us-east7-c(disable_requested)")
+
+        config = CleanerConfig(projects=["test-proj"], age_days=3, dry_run=False, enable_bq_logging=False)
+        processor = BucketProcessor(config=config, gcs_client=mock_gcs_client)
+        result = processor.process_all_projects()
+
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["summary"]["rcu_disabling_count"], 1)
+        self.assertEqual(result["summary"]["olm_count"], 0)
+        self.assertEqual(result["summary"]["failed_count"], 0)
+        mock_gcs_client.apply_lifecycle_rule.assert_not_called()
+
+    def test_sweep_time_budget_defers_remaining_buckets(self):
+        mock_gcs_client = MagicMock(spec=GCSClient)
+        b1 = self._create_mock_bucket("gcsfuse-e2e-b1", self.old_time)
+        b2 = self._create_mock_bucket("gcsfuse-e2e-b2", self.old_time)
+        mock_gcs_client.list_buckets.return_value = [b1, b2]
+
+        config = CleanerConfig(
+            projects=["test-proj"],
+            age_days=3,
+            max_runtime_seconds=10,
+            concurrency=1,
+            dry_run=False,
+            enable_bq_logging=False,
+        )
+        processor = BucketProcessor(config=config, gcs_client=mock_gcs_client)
+
+        # Simulate clock jumping past the sweep deadline immediately before processing buckets.
+        with patch("cleaner.bucket_processor.time.monotonic", side_effect=[100.0, 100.0, 200.0, 200.0, 200.0]):
+            result = processor.process_all_projects()
+
+        self.assertEqual(result["status"], "success")
+        self.assertTrue(result["summary"]["time_budget_reached"])
+        self.assertEqual(result["summary"]["deferred_count"], 2)
+        self.assertEqual(result["summary"]["deleted_count"], 0)
+        mock_gcs_client.delete_bucket.assert_not_called()
+
+
+class TestGCSClientAllBucketTypes(unittest.TestCase):
+    """Unit tests for GCSClient object emptying, managed/HNS folders, and RCU cache disable."""
+
+    def _make_api_error(self, code: int, msg: str) -> Exception:
+        err = RuntimeError(msg)
+        err.code = code
+        return err
+
+    def test_empties_more_than_256_objects_then_deletes_bucket(self):
+        storage_client = MagicMock()
+        storage_client._connection.api_request.return_value = {}
+        blobs = [MagicMock() for _ in range(305)]
+        storage_client.list_blobs.return_value = iter(blobs)
+
+        bucket = MagicMock()
+        bucket.name = "gcsfuse-e2e-large-flat-1"
+        bucket.client = storage_client
+        bucket.hierarchical_namespace_enabled = False
+        bucket._properties = {}
+
+        gcs = GCSClient()
+        gcs.delete_bucket(bucket, force=True)
+
+        self.assertEqual(storage_client.batch.call_count, 4)  # 100 + 100 + 100 + 5
+        self.assertEqual(sum(b.delete.call_count for b in blobs), 305)
+        bucket.delete.assert_called_once_with(force=False)
+
+    def test_deletes_managed_folders_and_hns_folders_deepest_first(self):
+        storage_client = MagicMock()
+        storage_client.list_blobs.return_value = iter([])
+
+        calls = []
+
+        def fake_api_request(method, path, query_params=None):
+            calls.append((method, path, query_params))
+            if method == "GET" and path.endswith("/managedFolders"):
+                return {"items": [{"name": "a/"}, {"name": "a/b/"}]}
+            if method == "GET" and path.endswith("/folders"):
+                return {"items": [{"name": "dir1/"}, {"name": "dir1/sub/"}]}
+            return {}
+
+        storage_client._connection.api_request.side_effect = fake_api_request
+
+        bucket = MagicMock()
+        bucket.name = "gcsfuse-e2e-mf-hns-1"
+        bucket.client = storage_client
+        bucket.hierarchical_namespace_enabled = True
+        bucket._properties = {"hierarchicalNamespace": {"enabled": True}}
+
+        gcs = GCSClient()
+        gcs.delete_bucket(bucket, force=True)
+
+        delete_paths = [p for m, p, _ in calls if m == "DELETE"]
+        self.assertEqual(
+            delete_paths,
+            [
+                "/b/gcsfuse-e2e-mf-hns-1/managedFolders/a%2Fb%2F",
+                "/b/gcsfuse-e2e-mf-hns-1/managedFolders/a%2F",
+                "/b/gcsfuse-e2e-mf-hns-1/folders/dir1%2Fsub%2F",
+                "/b/gcsfuse-e2e-mf-hns-1/folders/dir1%2F",
+            ],
+        )
+        bucket.delete.assert_called_once_with(force=False)
+
+    def test_rcu_bucket_triggers_async_disable_and_skips_if_already_disabled(self):
+        storage_client = MagicMock()
+        storage_client.list_blobs.return_value = iter([])
+        disable_calls = []
+
+        def fake_api_request(method, path, query_params=None):
+            if method == "GET" and path.endswith("/rapidCaches"):
+                return {
+                    "items": [
+                        {"rapidCacheId": "us-east7-c", "state": "running"},
+                        {"rapidCacheId": "us-east7-b", "state": "disabled"},
+                    ]
+                }
+            if method == "POST" and path.endswith("/disable"):
+                disable_calls.append(path)
+                return {"name": "operations/disable-op-1"}
+            return {}
+
+        storage_client._connection.api_request.side_effect = fake_api_request
+
+        bucket = MagicMock()
+        bucket.name = "gcsfuse-e2e-ops-rcu-1"
+        bucket.client = storage_client
+        bucket.hierarchical_namespace_enabled = True
+        bucket._properties = {"hierarchicalNamespace": {"enabled": True}}
+        bucket.delete.side_effect = self._make_api_error(409, "409 BUCKET_HAS_RAPID_CACHE")
+
+        gcs = GCSClient()
+        with self.assertRaises(RapidCacheAttachedError):
+            gcs.delete_bucket(bucket, force=True)
+
+        self.assertEqual(disable_calls, ["/b/gcsfuse-e2e-ops-rcu-1/rapidCaches/us-east7-c/disable"])
+
+    def test_apply_lifecycle_rule_is_idempotent(self):
+        bucket = MagicMock()
+        bucket.name = "gcsfuse-e2e-olm-1"
+        bucket.lifecycle_rules = [{"action": {"type": "Delete"}, "condition": {"age": 1}}]
+
+        gcs = GCSClient()
+        gcs.apply_lifecycle_rule(bucket, age_days=1)
+        bucket.patch.assert_not_called()
 
 
 class TestServiceLayer(unittest.TestCase):
