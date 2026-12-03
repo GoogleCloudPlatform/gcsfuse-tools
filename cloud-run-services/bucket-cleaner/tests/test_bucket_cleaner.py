@@ -137,7 +137,7 @@ class TestCleanerConfig(unittest.TestCase):
     def test_from_request_json(self):
         req = {
             "projects": ["proj-1", "proj-2"],
-            "prefix": "test-prefix-",
+            "prefix": "gcsfuse-e2e-operations-",
             "age_days": 5,
             "dry_run": True,
             "concurrency": 8,
@@ -145,7 +145,7 @@ class TestCleanerConfig(unittest.TestCase):
         }
         config = CleanerConfig.from_request(request_data=req)
         self.assertEqual(config.projects, ["proj-1", "proj-2"])
-        self.assertEqual(config.bucket_prefix, "test-prefix-")
+        self.assertEqual(config.bucket_prefix, "gcsfuse-e2e-operations-")
         self.assertEqual(config.age_days, 5)
         self.assertTrue(config.dry_run)
         self.assertEqual(config.concurrency, 8)
@@ -166,29 +166,35 @@ class TestCleanerConfig(unittest.TestCase):
     def test_from_query_args(self):
         args = {
             "project": "proj-single",
-            "age_days": "2",
+            "age_days": "4",
             "dry_run": "true",
         }
         config = CleanerConfig.from_request(query_args=args)
         self.assertEqual(config.projects, ["proj-single"])
-        self.assertEqual(config.age_days, 2)
+        self.assertEqual(config.age_days, 4)
         self.assertTrue(config.dry_run)
 
-    def test_age_hours_sub_day_resolution(self):
-        # Sub-day ages are rejected so running e2e jobs never lose their buckets.
-        with self.assertRaises(ValueError):
-            CleanerConfig.from_request(request_data={"age_hours": 12})
+    def test_age_hours_resolution_and_three_day_minimum(self):
+        # Anything younger than 3 days is rejected so running e2e jobs never lose their buckets.
+        for hours in (12, 48):
+            with self.assertRaises(ValueError):
+                CleanerConfig.from_request(request_data={"age_hours": hours})
 
-        # 36 hours should resolve to 1.5 days without integer truncation
-        config2 = CleanerConfig.from_request(query_args={"age_hours": "36"})
-        self.assertEqual(config2.age_days, 1.5)
-        self.assertEqual(config2.age_hours, 36)
+        # 84 hours should resolve to 3.5 days without integer truncation
+        config2 = CleanerConfig.from_request(query_args={"age_hours": "84"})
+        self.assertEqual(config2.age_days, 3.5)
+        self.assertEqual(config2.age_hours, 84)
 
-        # Whole day conversion (48 hours -> 2 days int)
-        config3 = CleanerConfig.from_request(request_data={"age_hours": 48})
-        self.assertEqual(config3.age_days, 2)
+        # Whole day conversion (72 hours -> 3 days int)
+        config3 = CleanerConfig.from_request(request_data={"age_hours": 72})
+        self.assertEqual(config3.age_days, 3)
         self.assertIsInstance(config3.age_days, int)
-        self.assertEqual(config3.age_hours, 48)
+        self.assertEqual(config3.age_hours, 72)
+
+    def test_prefix_must_stay_within_gcsfuse_e2e(self):
+        for prefix in ("gcs", "gcsfuse-", "other-team-", "gcsfuse-e2e"):
+            with self.assertRaises(ValueError):
+                CleanerConfig.from_request(request_data={"bucket_prefix": prefix})
 
     def test_invalid_configuration(self):
         with self.assertRaises(ValueError):
@@ -229,6 +235,21 @@ class TestBucketProcessor(unittest.TestCase):
         b.time_created = created_at
         b.labels = labels or {}
         return b
+
+    def test_only_prefixed_buckets_older_than_three_days_are_deleted(self):
+        mock_gcs_client = MagicMock(spec=GCSClient)
+        old = self._create_mock_bucket("gcsfuse-e2e-old", self.old_time)
+        young = self._create_mock_bucket("gcsfuse-e2e-young", self.now - datetime.timedelta(days=2))
+        foreign = self._create_mock_bucket("other-team-bucket", self.now - datetime.timedelta(days=30))
+        mock_gcs_client.list_buckets.return_value = [old, young, foreign]
+
+        # age_days=0 skips validate(); the processor still enforces the prefix and the 3-day minimum.
+        config = CleanerConfig(projects=["test-proj"], age_days=0, dry_run=False, enable_bq_logging=False)
+        result = BucketProcessor(config=config, gcs_client=mock_gcs_client).process_all_projects()
+
+        mock_gcs_client.delete_bucket.assert_called_once_with(old, force=True, deadline=ANY)
+        self.assertEqual(result["summary"]["skipped_count"], 2)
+        self.assertEqual(result["summary"]["age_days_threshold"], 3)
 
     def test_age_filtering_and_deletion(self):
         mock_gcs_client = MagicMock(spec=GCSClient)

@@ -18,7 +18,9 @@ from dataclasses import dataclass, field
 import os
 from typing import Any, Dict, List, Optional, Union
 
-MIN_AGE_DAYS = 1
+# Only e2e test buckets older than three days may ever be deleted.
+REQUIRED_BUCKET_PREFIX = "gcsfuse-e2e-"
+MIN_AGE_DAYS = 3
 
 
 def _parse_age_days(val: Any) -> Union[int, float]:
@@ -298,12 +300,16 @@ class CleanerConfig:
         if not self.bucket_prefix:
             raise ValueError("Bucket prefix cannot be empty.")
 
+        if not self.bucket_prefix.startswith(REQUIRED_BUCKET_PREFIX):
+            raise ValueError(
+                f"bucket_prefix must start with '{REQUIRED_BUCKET_PREFIX}', got '{self.bucket_prefix}'"
+            )
+
         if self.age_days < 0:
             raise ValueError(f"age_days must be >= 0, got {self.age_days}")
 
         if self.age_days < MIN_AGE_DAYS:
-            # Buckets younger than a day may still be in use by running e2e jobs.
-            raise ValueError(f"age_days must be >= {MIN_AGE_DAYS} for scheduled sweeps, got {self.age_days}")
+            raise ValueError(f"age_days must be >= {MIN_AGE_DAYS}, got {self.age_days}")
 
         if self.concurrency < 1:
             raise ValueError(f"concurrency must be at least 1, got {self.concurrency}")

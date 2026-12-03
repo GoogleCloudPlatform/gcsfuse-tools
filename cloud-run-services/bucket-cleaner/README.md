@@ -10,7 +10,7 @@ Orphan test buckets accumulate when Kokoro CI runs or developer presubmits are i
 
 1. **Per-Project Deployment**: Each project (`gcs-fuse-test`, `gcs-fuse-test-ml`) runs its own `bucket-cleaner` service and scheduler, and sweeps only its own buckets.
 2. **Server-Side Prefix Filtering**: Queries Cloud Storage directly with prefix `gcsfuse-e2e-` to eliminate unnecessary listing overhead.
-3. **Age-Based Retention Policy**: Only buckets older than `age_days` (default: 3 days) are targeted, oldest first, so running CI jobs are never touched.
+3. **Age-Based Retention Policy**: Only buckets older than `age_days` (default and minimum: 3 days) are targeted, oldest first, so running CI jobs are never touched. The `gcsfuse-e2e-` prefix and the 3-day minimum are enforced in code.
 4. **All Bucket Types**: Flat, HNS, zonal, and RCU buckets. Objects (all versions) are deleted in batches of 100 (no 256-object limit), then managed folders, then HNS folders. Folder trees with more than 50 folders are removed with server-side `deleteRecursive`.
 5. **Stateless RCU Handling**: If a Rapid Cache Ultra cache is attached, the sweep requests an async cache disable and moves on. A later sweep deletes the bucket once GCS detaches the cache. Nothing is stored between sweeps.
 6. **Rate Limit Aware**: GCS allows about one bucket create/delete every 2 seconds per project, so bucket deletes are spaced `bucket_delete_interval_seconds` (default 2s) apart and retried on 429. Buckets that miss their slot are retried on the next sweep.

@@ -21,7 +21,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from cleaner.config import CleanerConfig
+from cleaner.config import MIN_AGE_DAYS, REQUIRED_BUCKET_PREFIX, CleanerConfig
 from cleaner.gcs_client import (
     BucketDeleteDeferredError,
     EmptyingTimeoutError,
@@ -72,7 +72,9 @@ class BucketProcessor:
     def process_all_projects(self) -> Dict[str, Any]:
         """Execute cleanup sweep across all configured target projects."""
         now_utc = datetime.datetime.now(datetime.timezone.utc)
-        cutoff_time = now_utc - datetime.timedelta(days=self.config.age_days)
+        # Never delete buckets younger than MIN_AGE_DAYS, even if the config asks for less.
+        age_days = max(self.config.age_days, MIN_AGE_DAYS)
+        cutoff_time = now_utc - datetime.timedelta(days=age_days)
         sweep_start = time.monotonic()
         sweep_deadline = sweep_start + self.config.max_runtime_seconds
 
@@ -82,7 +84,7 @@ class BucketProcessor:
             self.config.projects,
             self.config.bucket_prefix,
             cutoff_time.isoformat(),
-            self.config.age_days,
+            age_days,
             self.config.max_delete,
             self.config.max_runtime_seconds,
             self.config.dry_run,
@@ -104,7 +106,7 @@ class BucketProcessor:
             "max_runtime_seconds": self.config.max_runtime_seconds,
             "time_budget_reached": False,
             "dry_run": self.config.dry_run,
-            "age_days_threshold": self.config.age_days,
+            "age_days_threshold": age_days,
             "cutoff_timestamp": cutoff_time.isoformat(),
         }
 
@@ -311,6 +313,12 @@ class BucketProcessor:
         protected_skipped_count = 0
 
         for b in buckets:
+            # Defense in depth on top of the server-side prefix filter.
+            name = getattr(b, "name", "") or ""
+            if not (name.startswith(REQUIRED_BUCKET_PREFIX) and name.startswith(self.config.bucket_prefix)):
+                skipped_count += 1
+                continue
+
             if _is_protected_bucket(b):
                 skipped_count += 1
                 protected_skipped_count += 1
@@ -350,7 +358,7 @@ class BucketProcessor:
             total_scanned,
             self.config.bucket_prefix,
             total_eligible,
-            self.config.age_days,
+            max(self.config.age_days, MIN_AGE_DAYS),
             len(ordered_buckets),
             skipped_count,
             protected_skipped_count,
