@@ -18,11 +18,22 @@ from dataclasses import dataclass, field
 import os
 from typing import Any, Dict, List, Optional, Union
 
+# Only e2e test buckets older than three days may ever be deleted.
+REQUIRED_BUCKET_PREFIX = "gcsfuse-e2e-"
+MIN_AGE_DAYS = 3
+
 
 def _parse_age_days(val: Any) -> Union[int, float]:
     """Parse age in days, returning an int if whole or float for fractional days."""
     f = float(val)
     return int(f) if f.is_integer() else f
+
+
+def _parse_bool(val: Any) -> bool:
+    """Parse booleans consistently from bools or string values ('true'/'false')."""
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() in ("true", "1", "yes")
 
 
 @dataclass(frozen=True)
@@ -36,7 +47,11 @@ class CleanerConfig:
     concurrency: int = 32
     batch_size: int = 50
     apply_olm_fallback: bool = True
-    bucket_delete_timeout: int = 60
+    bucket_delete_timeout: int = 120
+    # Budget + 45s hang grace stays under Cloud Scheduler's 1800s (30m) max HTTP attempt deadline.
+    max_runtime_seconds: int = 1700
+    # GCS allows roughly one bucket create/delete per 2s per project.
+    bucket_delete_interval_seconds: float = 2.0
     max_delete: Optional[int] = None
     bq_project: str = "gcs-fuse-test-ml"
     bq_dataset: str = "bucket_cleaner_metrics"
@@ -101,6 +116,18 @@ class CleanerConfig:
             except ValueError:
                 pass
 
+        if "MAX_RUNTIME_SECONDS" in os.environ:
+            try:
+                data["max_runtime_seconds"] = int(os.environ["MAX_RUNTIME_SECONDS"])
+            except ValueError:
+                pass
+
+        if "BUCKET_DELETE_INTERVAL_SECONDS" in os.environ:
+            try:
+                data["bucket_delete_interval_seconds"] = float(os.environ["BUCKET_DELETE_INTERVAL_SECONDS"])
+            except ValueError:
+                pass
+
         if "MAX_DELETE" in os.environ:
             try:
                 data["max_delete"] = int(os.environ["MAX_DELETE"])
@@ -154,6 +181,18 @@ class CleanerConfig:
                 except ValueError:
                     pass
 
+            if "max_runtime_seconds" in query_args:
+                try:
+                    data["max_runtime_seconds"] = int(query_args["max_runtime_seconds"])
+                except ValueError:
+                    pass
+
+            if "bucket_delete_interval_seconds" in query_args:
+                try:
+                    data["bucket_delete_interval_seconds"] = float(query_args["bucket_delete_interval_seconds"])
+                except ValueError:
+                    pass
+
             if "max_delete" in query_args:
                 data["max_delete"] = int(query_args["max_delete"])
             elif "max_buckets" in query_args:
@@ -200,11 +239,7 @@ class CleanerConfig:
                     pass
 
             if "dry_run" in request_data:
-                d_val = request_data["dry_run"]
-                if isinstance(d_val, bool):
-                    data["dry_run"] = d_val
-                else:
-                    data["dry_run"] = str(d_val).strip().lower() in ("true", "1", "yes")
+                data["dry_run"] = _parse_bool(request_data["dry_run"])
 
             if "concurrency" in request_data:
                 data["concurrency"] = int(request_data["concurrency"])
@@ -213,11 +248,23 @@ class CleanerConfig:
                 data["batch_size"] = int(request_data["batch_size"])
 
             if "apply_olm_fallback" in request_data:
-                data["apply_olm_fallback"] = bool(request_data["apply_olm_fallback"])
+                data["apply_olm_fallback"] = _parse_bool(request_data["apply_olm_fallback"])
 
             if "bucket_delete_timeout" in request_data:
                 try:
                     data["bucket_delete_timeout"] = int(request_data["bucket_delete_timeout"])
+                except ValueError:
+                    pass
+
+            if "max_runtime_seconds" in request_data:
+                try:
+                    data["max_runtime_seconds"] = int(request_data["max_runtime_seconds"])
+                except ValueError:
+                    pass
+
+            if "bucket_delete_interval_seconds" in request_data:
+                try:
+                    data["bucket_delete_interval_seconds"] = float(request_data["bucket_delete_interval_seconds"])
                 except ValueError:
                     pass
 
@@ -235,7 +282,7 @@ class CleanerConfig:
             if "bq_table" in request_data:
                 data["bq_table"] = str(request_data["bq_table"])
             if "enable_bq_logging" in request_data:
-                data["enable_bq_logging"] = bool(request_data["enable_bq_logging"])
+                data["enable_bq_logging"] = _parse_bool(request_data["enable_bq_logging"])
 
         # Construct and validate
         config = cls(**data)
@@ -253,8 +300,16 @@ class CleanerConfig:
         if not self.bucket_prefix:
             raise ValueError("Bucket prefix cannot be empty.")
 
+        if not self.bucket_prefix.startswith(REQUIRED_BUCKET_PREFIX):
+            raise ValueError(
+                f"bucket_prefix must start with '{REQUIRED_BUCKET_PREFIX}', got '{self.bucket_prefix}'"
+            )
+
         if self.age_days < 0:
             raise ValueError(f"age_days must be >= 0, got {self.age_days}")
+
+        if self.age_days < MIN_AGE_DAYS:
+            raise ValueError(f"age_days must be >= {MIN_AGE_DAYS}, got {self.age_days}")
 
         if self.concurrency < 1:
             raise ValueError(f"concurrency must be at least 1, got {self.concurrency}")
@@ -264,6 +319,14 @@ class CleanerConfig:
 
         if self.bucket_delete_timeout < 1:
             raise ValueError(f"bucket_delete_timeout must be at least 1 second, got {self.bucket_delete_timeout}")
+
+        if self.max_runtime_seconds < 1:
+            raise ValueError(f"max_runtime_seconds must be at least 1 second, got {self.max_runtime_seconds}")
+
+        if self.bucket_delete_interval_seconds < 0:
+            raise ValueError(
+                f"bucket_delete_interval_seconds must be >= 0, got {self.bucket_delete_interval_seconds}"
+            )
 
         if self.max_delete is not None and self.max_delete < 1:
             raise ValueError(f"max_delete must be at least 1 if specified, got {self.max_delete}")

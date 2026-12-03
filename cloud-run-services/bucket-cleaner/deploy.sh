@@ -39,7 +39,8 @@ APP_NAME="bucket-cleaner"
 REPO_NAME="${REPO_NAME:-gcsfuse-tools}"
 SERVICE_NAME="${SERVICE_NAME:-${APP_NAME}}"
 SCHEDULE_NAME="${SCHEDULE_NAME:-${APP_NAME}-scheduler}"
-CRON_SCHEDULE="${CRON_SCHEDULE:-0 20 * * *}"
+CRON_SCHEDULE="${CRON_SCHEDULE:-0 0 * * *}"
+AGE_DAYS="${AGE_DAYS:-3}"
 
 # Service Accounts
 RUNNER_SA_NAME="${RUNNER_SA_NAME:-${APP_NAME}-sa}"
@@ -371,11 +372,9 @@ setup_service_accounts() {
   done
 
   # Assign BigQuery roles on gcs-fuse-test-ml for daily metrics logging
-  if [[ "${PROJECT_ID}" != "gcs-fuse-test-ml" ]]; then
-    for role in "roles/bigquery.dataEditor" "roles/bigquery.jobUser"; do
-      ensure_project_iam_role "gcs-fuse-test-ml" "serviceAccount:${RUNNER_SA_EMAIL}" "${role}" || true
-    done
-  fi
+  for role in "roles/bigquery.dataEditor" "roles/bigquery.jobUser"; do
+    ensure_project_iam_role "gcs-fuse-test-ml" "serviceAccount:${RUNNER_SA_EMAIL}" "${role}" || true
+  done
 
   # 2. Scheduler Service Account (Invoker)
   if [[ "${DRY_RUN}" == "true" ]]; then
@@ -436,7 +435,9 @@ deploy_cloud_run_service() {
     --no-allow-unauthenticated \
     --timeout 3600s \
     --memory 512Mi \
-    --set-env-vars "PROJECT_ID=${PROJECT_ID},DRY_RUN=${DRY_RUN}" \
+    --max-instances 1 \
+    --concurrency 1 \
+    --set-env-vars "^|^PROJECTS=${PROJECT_ID}|AGE_DAYS=${AGE_DAYS}|MAX_RUNTIME_SECONDS=1700|DRY_RUN=${DRY_RUN}" \
     --quiet
 
   # Retrieve deployed service HTTPS URL
@@ -457,7 +458,7 @@ deploy_cloud_run_service() {
 deploy_scheduler() {
   log "Configuring Cloud Scheduler trigger: ${SCHEDULE_NAME}..."
 
-  local payload="{\"projects\":[\"gcs-fuse-test\",\"gcs-fuse-test-ml\"],\"age_days\":3,\"dry_run\":${DRY_RUN}}"
+  local payload="{\"projects\":[\"${PROJECT_ID}\"],\"age_days\":${AGE_DAYS},\"max_runtime_seconds\":1700,\"dry_run\":${DRY_RUN}}"
   local common_args=(
     --project "${PROJECT_ID}"
     --location "${REGION}"

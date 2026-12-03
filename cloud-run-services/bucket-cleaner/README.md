@@ -8,13 +8,28 @@ Orphan test buckets accumulate when Kokoro CI runs or developer presubmits are i
 
 ## Key Features
 
-1. **Multi-Project Scanning**: Audits both `gcs-fuse-test` and `gcs-fuse-test-ml` in a single coordinated run.
+1. **Per-Project Deployment**: Each project (`gcs-fuse-test`, `gcs-fuse-test-ml`) runs its own `bucket-cleaner` service and scheduler, and sweeps only its own buckets.
 2. **Server-Side Prefix Filtering**: Queries Cloud Storage directly with prefix `gcsfuse-e2e-` to eliminate unnecessary listing overhead.
-3. **Age-Based Retention Policy**: Safely checks bucket `time_created`. Only buckets older than `age_days` (default: 3 days / 72 hours) are targeted, strictly protecting currently running CI and nightly jobs.
-4. **Concurrent High-Throughput Deletion**: Uses a configurable worker pool (`concurrency=16`) to delete buckets in parallel, capable of deleting thousands of buckets in minutes.
-5. **Dual-Layer Safety & OLM Fallback**: Uses `bucket.delete(force=True)` to wipe objects and buckets. If an individual bucket cannot be immediately purged (due to rate limits, Managed Folders, or locks), it dynamically applies a 1-day **Object Lifecycle Management (OLM)** expiration rule so Cloud Storage server-side cleans objects before the next sweep.
-6. **Progress Logging**: Emits structured progress logs (e.g. `Processed X/Y eligible buckets...`) at configurable batch intervals (`batch_size=50`).
-7. **Zero-Trust Security**: Cloud Run endpoint requires strict OIDC bearer token authentication via Cloud Scheduler.
+3. **Age-Based Retention Policy**: Only buckets older than `age_days` (default and minimum: 3 days) are targeted, oldest first, so running CI jobs are never touched. The `gcsfuse-e2e-` prefix and the 3-day minimum are enforced in code.
+4. **All Bucket Types**: Flat, HNS, zonal, and RCU buckets. Objects (all versions) are deleted in batches of 100 (no 256-object limit), then managed folders, then HNS folders. Folder trees with more than 50 folders are removed with server-side `deleteRecursive`.
+5. **Stateless RCU Handling**: If a Rapid Cache Ultra cache is attached, the sweep requests an async cache disable and moves on. A later sweep deletes the bucket once GCS detaches the cache. Nothing is stored between sweeps.
+6. **Rate Limit Aware**: GCS allows about one bucket create/delete every 2 seconds per project, so bucket deletes are spaced `bucket_delete_interval_seconds` (default 2s) apart and retried on 429. Buckets that miss their slot are retried on the next sweep.
+7. **OLM Fallback**: If objects are still left when the per-bucket timeout expires, a 1-day **Object Lifecycle Management (OLM)** delete rule is added so GCS removes them before the next sweep.
+8. **Label Guard**: Buckets labeled `keep=true`, `do_not_delete=true`, or `do-not-delete=true` are skipped.
+9. **Zero-Trust Security**: Cloud Run endpoint requires strict OIDC bearer token authentication via Cloud Scheduler.
+
+## Limits and Timeouts
+
+| Setting | Value | Notes |
+| :--- | :--- | :--- |
+| Schedule | `0 0 * * *` UTC | Once a day. |
+| Cloud Scheduler attempt deadline | 1800s | Maximum for HTTP targets. |
+| Sweep time budget (`max_runtime_seconds`) | 1700s | No new bucket starts after this; in-flight buckets finish within their own timeout. |
+| Per-bucket timeout (`bucket_delete_timeout`) | 120s | Plus a 45s grace before a stuck call is treated as hung. |
+| Bucket delete spacing (`bucket_delete_interval_seconds`) | 2s | Caps one sweep at roughly 850 bucket deletes per project. |
+| Cloud Run | `--timeout=3600s --max-instances=1 --concurrency=1` | Prevents overlapping sweeps. |
+
+Sweep results are reported as `deleted`, `rcu_disabling` (cache disable in progress), `deferred` (retried next sweep), `olm`, and `failed`.
 
 ---
 
