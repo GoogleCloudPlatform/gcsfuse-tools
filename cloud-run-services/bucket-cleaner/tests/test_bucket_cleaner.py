@@ -575,6 +575,55 @@ class TestGCSClientAllBucketTypes(unittest.TestCase):
             self.assertIn("timeout", blob.delete.call_args.kwargs)
         bucket.delete.assert_called_once_with(force=False, timeout=ANY, retry=None)
 
+    def test_requester_pays_bucket_bills_its_own_project(self):
+        storage_client = MagicMock()
+        storage_client.project = "gcs-fuse-test"
+        storage_client.list_blobs.return_value = iter([])
+        calls = []
+
+        def fake_api_request(method, path, query_params=None, **_kwargs):
+            calls.append((method, path, query_params))
+            return {}
+
+        storage_client._connection.api_request.side_effect = fake_api_request
+        bucket = _mock_bucket("gcsfuse-e2e-requester_pays_bucket-flat-1", storage_client, hns=False)
+        bucket.requester_pays = True
+        billed = _mock_bucket(bucket.name, storage_client, hns=False)
+        storage_client.bucket.return_value = billed
+
+        GCSClient(bucket_delete_interval_seconds=0).delete_bucket(bucket, force=True)
+
+        storage_client.bucket.assert_called_once_with(bucket.name, user_project="gcs-fuse-test")
+        billed.reload.assert_called_once()
+        self.assertIs(storage_client.list_blobs.call_args.args[0], billed)
+        billed.delete.assert_called_once_with(force=False, timeout=ANY, retry=None)
+        bucket.delete.assert_not_called()
+        self.assertTrue(calls)
+        for _, path, params in calls:
+            self.assertEqual(params.get("userProject"), "gcs-fuse-test", path)
+
+    def test_bucket_without_requester_pays_sends_no_user_project(self):
+        storage_client = MagicMock()
+        storage_client.project = "gcs-fuse-test"
+        storage_client.list_blobs.return_value = iter([])
+        calls = []
+
+        def fake_api_request(method, path, query_params=None, **_kwargs):
+            calls.append((method, path, query_params))
+            return {}
+
+        storage_client._connection.api_request.side_effect = fake_api_request
+        bucket = _mock_bucket("gcsfuse-e2e-plain-flat-1", storage_client, hns=False)
+        bucket.requester_pays = False
+
+        GCSClient(bucket_delete_interval_seconds=0).delete_bucket(bucket, force=True)
+
+        storage_client.bucket.assert_not_called()
+        bucket.delete.assert_called_once_with(force=False, timeout=ANY, retry=None)
+        self.assertTrue(calls)
+        for _, path, params in calls:
+            self.assertNotIn("userProject", params, path)
+
     def test_deletes_managed_folders_and_hns_folders_deepest_first(self):
         storage_client = MagicMock()
         storage_client.list_blobs.return_value = iter([])

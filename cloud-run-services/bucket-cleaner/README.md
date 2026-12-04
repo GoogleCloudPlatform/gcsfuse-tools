@@ -61,7 +61,7 @@ Sweep results are reported as `deleted`, `rcu_disabling` (cache disable in progr
 
 | Identity | Recommended Service Account | Roles Required | Purpose |
 | :--- | :--- | :--- | :--- |
-| **Cloud Run Runner** | `bucket-cleaner-sa@gcs-fuse-test.iam.gserviceaccount.com` | `roles/storage.admin`<br/>`roles/logging.logWriter` | List, inspect, and delete buckets across target projects; write structured logs. |
+| **Cloud Run Runner** | `bucket-cleaner-sa@gcs-fuse-test.iam.gserviceaccount.com` | `roles/storage.admin`<br/>`roles/logging.logWriter`<br/>`roles/serviceusage.serviceUsageConsumer` | List, inspect, and delete buckets across target projects; bill requester-pays bucket requests to the bucket's own project; write structured logs. |
 | **Cloud Scheduler Invoker** | `bucket-cleaner-sched@gcs-fuse-test.iam.gserviceaccount.com` | `roles/run.invoker` | Generate OIDC token to invoke Cloud Run endpoint. |
 
 > [!NOTE]
