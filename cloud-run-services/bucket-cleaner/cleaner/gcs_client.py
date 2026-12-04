@@ -229,6 +229,8 @@ class GCSClient:
         self._clients_lock = threading.Lock()
         self._delete_interval = max(0.0, float(bucket_delete_interval_seconds))
         self._delete_limiters: Dict[str, _IntervalRateLimiter] = {}
+        # Billing project per requester-pays bucket, sent as userProject on its raw JSON API calls.
+        self._billing_projects: Dict[str, str] = {}
         self._stats_lock = threading.Lock()
         self._stats: Dict[str, int] = {
             "bucket_delete_throttled": 0,
@@ -292,6 +294,19 @@ class GCSClient:
             return self.get_client(project)
         return None
 
+    def _with_billing_project(self, bucket: Any, client: Any) -> Any:
+        """Return a bucket handle that bills requester-pays requests to the bucket's own project.
+
+        Requester-pays buckets need a userProject on every request from callers that can't
+        assign billing on the bucket's project, such as the cleaner's service account.
+        """
+        if getattr(bucket, "requester_pays", False) is not True:
+            return bucket
+        billed = client.bucket(bucket.name, user_project=client.project)
+        billed.reload(timeout=_REQUEST_TIMEOUT_SECONDS)
+        self._billing_projects[bucket.name] = client.project
+        return billed
+
     def _delete_limiter(self, client: Any) -> _IntervalRateLimiter:
         key = str(getattr(client, "project", None) or "default")
         with self._clients_lock:
@@ -319,12 +334,16 @@ class GCSClient:
         connection = getattr(client, "_connection", None)
         if connection is None:
             return {}
+        params = dict(query_params or {})
+        parts = path.split("/")
+        if len(parts) > 2 and parts[1] == "b" and parts[2] in self._billing_projects:
+            params.setdefault("userProject", self._billing_projects[parts[2]])
         for attempt in range(_MAX_API_ATTEMPTS):
             try:
                 return connection.api_request(
                     method=method,
                     path=path,
-                    query_params=dict(query_params or {}),
+                    query_params=dict(params),
                     timeout=_REQUEST_TIMEOUT_SECONDS,
                 )
             except Exception as exc:
@@ -679,6 +698,7 @@ class GCSClient:
         client = self._resolve_bucket_client(bucket)
         if client is None:
             raise RuntimeError(f"No storage client available for gs://{bucket.name}")
+        bucket = self._with_billing_project(bucket, client)
         is_hns = _is_hns_bucket(bucket)
 
         if is_hns:
@@ -711,6 +731,9 @@ class GCSClient:
 
     def apply_lifecycle_rule(self, bucket: Any, age_days: Union[int, float] = 1) -> None:
         """Apply an Object Lifecycle Management (OLM) rule so GCS deletes leftover objects."""
+        client = self._resolve_bucket_client(bucket)
+        if client is not None:
+            bucket = self._with_billing_project(bucket, client)
         days_int = max(1, int(round(age_days)))
         rule = {
             "action": {"type": "Delete"},
