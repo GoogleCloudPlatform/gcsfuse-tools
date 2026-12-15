@@ -367,7 +367,7 @@ setup_service_accounts() {
   fi
 
   # Verify and assign roles to Runner SA
-  for role in "roles/storage.admin" "roles/logging.logWriter"; do
+  for role in "roles/storage.admin" "roles/logging.logWriter" "roles/serviceusage.serviceUsageConsumer"; do
     ensure_project_iam_role "${PROJECT_ID}" "serviceAccount:${RUNNER_SA_EMAIL}" "${role}"
   done
 

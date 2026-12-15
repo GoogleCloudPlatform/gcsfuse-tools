@@ -14,7 +14,11 @@
 
 """Core orchestration logic for identifying, batching, and deleting orphan GCS buckets."""
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import (
+    ThreadPoolExecutor,
+    TimeoutError as FuturesTimeoutError,
+    as_completed,
+)
 import datetime
 import logging
 import threading
@@ -463,7 +467,7 @@ class BucketProcessor:
                 log("Emptying gs://%s did not finish within %ds: %s", b_name, int(effective_timeout), empty_err)
                 return _olm_fallback(bucket, b_name, f"Emptying timed out after {int(effective_timeout)}s")
             except Exception as del_err:
-                if isinstance(del_err, TimeoutError) and not delete_future.done():
+                if isinstance(del_err, (TimeoutError, FuturesTimeoutError)) and not delete_future.done():
                     # The call is stuck in the deleter thread; its state is unknown, so do not apply OLM.
                     delete_future.cancel()
                     logger.warning("Delete call for gs://%s is still running; deferring to next sweep.", b_name)
