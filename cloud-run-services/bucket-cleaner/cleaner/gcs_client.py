@@ -304,7 +304,8 @@ class GCSClient:
             return bucket
         billed = client.bucket(bucket.name, user_project=client.project)
         billed.reload(timeout=_REQUEST_TIMEOUT_SECONDS)
-        self._billing_projects[bucket.name] = client.project
+        with self._clients_lock:
+            self._billing_projects[bucket.name] = client.project
         return billed
 
     def _delete_limiter(self, client: Any) -> _IntervalRateLimiter:
@@ -336,8 +337,11 @@ class GCSClient:
             return {}
         params = dict(query_params or {})
         parts = path.split("/")
-        if len(parts) > 2 and parts[1] == "b" and parts[2] in self._billing_projects:
-            params.setdefault("userProject", self._billing_projects[parts[2]])
+        if len(parts) > 2 and parts[1] == "b":
+            with self._clients_lock:
+                billing_project = self._billing_projects.get(parts[2])
+            if billing_project:
+                params.setdefault("userProject", billing_project)
         for attempt in range(_MAX_API_ATTEMPTS):
             try:
                 return connection.api_request(
